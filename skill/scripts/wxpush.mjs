@@ -4,16 +4,28 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const DEFAULT_CONFIG_PATH = path.join(os.homedir(), ".config", "wxrelay", "config.json");
+const PRIMARY_CONFIG_PATH = path.join(os.homedir(), ".config", "wx", "config.json");
+const LEGACY_CONFIG_PATH = path.join(os.homedir(), ".config", "wxrelay", "config.json");
 const FIXED_PUSH_PREFIX = "p_9f3c7a1e8b4d2f60";
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]);
+const API_TIMEOUT_MS = 30_000;
+const UPLOAD_TIMEOUT_MS = 120_000;
+
+class PushError extends Error {
+  constructor(code, message, extra = {}) {
+    super(message);
+    this.name = "PushError";
+    this.code = code;
+    this.extra = extra;
+  }
+}
 
 function printUsage() {
   console.error(`Usage:
-  node wxpush.mjs status [--config <path>]
-  node wxpush.mjs text "<message>" [--config <path>]
-  node wxpush.mjs text --stdin [--config <path>]
-  node wxpush.mjs file <file_path> [--as auto|image|file] [--name <filename>] [--caption "<text>"] [--via-server] [--config <path>]
+  node wx-push.mjs status [--config <path>]
+  node wx-push.mjs text "<message>" [--config <path>]
+  node wx-push.mjs text --stdin [--config <path>]
+  node wx-push.mjs file <file_path> [--as auto|image|file] [--name <filename>] [--caption "<text>"] [--via-server] [--config <path>]
 `);
 }
 
@@ -53,27 +65,40 @@ function resolvePushURL(baseOrPushUrl) {
 }
 
 function loadConfig(customPath) {
-  const cfgPath = customPath || process.env.WXRELAY_CONFIG || DEFAULT_CONFIG_PATH;
-  const envBase = process.env.WXRELAY_BASE_URL || process.env.WXRELAY_PUSH_URL;
-  const envKey = process.env.WXRELAY_PUSH_KEY;
+  const envBase = process.env.WX_BASE_URL || process.env.WXRELAY_BASE_URL || process.env.WXRELAY_PUSH_URL;
+  const envKey = process.env.WX_PUSH_KEY || process.env.WXRELAY_PUSH_KEY;
   if (envBase && envKey) {
     return {
       push_url: resolvePushURL(envBase),
       push_key: envKey.trim(),
-      direct_cdn: process.env.WXRELAY_DIRECT_CDN !== "false",
+      direct_cdn: (process.env.WX_DIRECT_CDN ?? process.env.WXRELAY_DIRECT_CDN) !== "false",
     };
   }
-  if (!fs.existsSync(cfgPath)) {
-    throw new Error(`Config not found: ${cfgPath}. Please create it from config.example.json.`);
+
+  let cfgPath = customPath || process.env.WX_CONFIG || process.env.WXRELAY_CONFIG;
+  if (!cfgPath) {
+    cfgPath = fs.existsSync(PRIMARY_CONFIG_PATH) ? PRIMARY_CONFIG_PATH : LEGACY_CONFIG_PATH;
   }
-  const raw = JSON.parse(fs.readFileSync(cfgPath, "utf-8"));
+  if (!fs.existsSync(cfgPath)) {
+    throw new PushError(
+      "CONFIG_NOT_FOUND",
+      `Config not found (${PRIMARY_CONFIG_PATH}). Please configure wx credentials first.`
+    );
+  }
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(cfgPath, "utf-8"));
+  } catch (err) {
+    throw new PushError("CONFIG_INVALID", `Failed to parse wx config JSON: ${err.message}`);
+  }
   const urlVal = raw.base_url || raw.push_url;
-  if (!urlVal || !raw.push_key) {
-    throw new Error(`Invalid config in ${cfgPath}: base_url and push_key are required.`);
+  const keyVal = raw.push_key || raw.key;
+  if (!urlVal || !keyVal) {
+    throw new PushError("CONFIG_INVALID", "Invalid wx config: base_url and push_key are required.");
   }
   return {
     push_url: resolvePushURL(urlVal),
-    push_key: String(raw.push_key).trim(),
+    push_key: String(keyVal).trim(),
     direct_cdn: raw.direct_cdn !== false,
   };
 }
@@ -86,21 +111,41 @@ async function readStdin() {
   return Buffer.concat(chunks).toString("utf-8").trim();
 }
 
+async function fetchWithTimeout(url, options, timeoutMs, stage) {
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    if (err && (err.name === "TimeoutError" || err.name === "AbortError")) {
+      throw new PushError("TIMEOUT", `${stage} timed out after ${timeoutMs}ms`);
+    }
+    const detail = err?.cause?.message || err?.message || String(err);
+    throw new PushError("NETWORK_ERROR", `${stage} network request failed: ${detail}`);
+  }
+}
+
 async function apiJson(cfg, subPath, method, body) {
-  const res = await fetch(`${cfg.push_url}/${subPath}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${cfg.push_key}`,
-      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+  const res = await fetchWithTimeout(
+    `${cfg.push_url}/${subPath}`,
+    {
+      method,
+      headers: {
+        Authorization: `Bearer ${cfg.push_key}`,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
     },
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+    API_TIMEOUT_MS,
+    `WxRelay ${subPath}`
+  );
   const text = await res.text();
   let data;
   try {
     data = JSON.parse(text);
   } catch {
-    data = { raw: text };
+    data = { ok: false, code: `HTTP_${res.status}`, error: text.trim() || `HTTP ${res.status}` };
   }
   return { status: res.status, ok: res.ok, data };
 }
@@ -126,7 +171,6 @@ async function pushFileDirectCDN(cfg, filePath, filename, asType, caption) {
   const rawMd5 = crypto.createHash("md5").update(rawBuf).digest("hex");
   const encrypted = encryptAesEcb(rawBuf, aesKey);
 
-  // 1. Presign upload URL via wxrelay (JSON signaling only, zero file bandwidth on relay)
   const presign = await apiJson(cfg, "media/presign", "POST", {
     filekey,
     media_type: mediaType,
@@ -136,19 +180,25 @@ async function pushFileDirectCDN(cfg, filePath, filename, asType, caption) {
     aeskey: aesKeyHex,
     no_need_thumb: true,
   });
-  if (!presign.ok || !presign.data.ok || !presign.data.upload_url) {
+  if (!presign.ok || !presign.data || presign.data.ok !== true || !presign.data.upload_url) {
     return presign;
   }
 
-  // 2. Direct POST encrypted payload to Tencent CDN
-  const cdnRes = await fetch(presign.data.upload_url, {
-    method: "POST",
-    headers: { "Content-Type": "application/octet-stream" },
-    body: new Uint8Array(encrypted),
-  });
+  const cdnRes = await fetchWithTimeout(
+    presign.data.upload_url,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: new Uint8Array(encrypted),
+    },
+    UPLOAD_TIMEOUT_MS,
+    "WeChat CDN upload"
+  );
   if (!cdnRes.ok) {
     const errText = cdnRes.headers.get("x-error-message") || (await cdnRes.text());
-    throw new Error(`CDN upload failed HTTP ${cdnRes.status}: ${errText}`);
+    throw new PushError("CDN_UPLOAD_FAILED", `CDN upload failed HTTP ${cdnRes.status}: ${errText}`, {
+      http_status: cdnRes.status,
+    });
   }
 
   let downloadParam =
@@ -160,7 +210,7 @@ async function pushFileDirectCDN(cfg, filePath, filename, asType, caption) {
     downloadParam = new URL(presign.data.upload_full_url).searchParams.get("encrypted_query_param") || "";
   }
   if (!downloadParam) {
-    throw new Error("CDN upload response missing x-encrypted-param header");
+    throw new PushError("CDN_UPLOAD_FAILED", "CDN upload response missing x-encrypted-param header");
   }
 
   const cdnMedia = {
@@ -182,7 +232,6 @@ async function pushFileDirectCDN(cfg, filePath, filename, asType, caption) {
           },
         };
 
-  // 3. Instruct wxrelay to deliver message item with cached context_token
   return apiJson(cfg, "media/send", "POST", {
     summary: `文件: ${filename} (${rawBuf.length} bytes)`,
     caption: caption || "",
@@ -198,19 +247,49 @@ async function pushFileViaServer(cfg, filePath, filename, asType, caption) {
   if (asType) form.append("as_type", asType);
   if (caption) form.append("caption", caption);
 
-  const res = await fetch(`${cfg.push_url}/file`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${cfg.push_key}` },
-    body: form,
-  });
+  const res = await fetchWithTimeout(
+    `${cfg.push_url}/file`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cfg.push_key}` },
+      body: form,
+    },
+    UPLOAD_TIMEOUT_MS,
+    "WxRelay file upload"
+  );
   const text = await res.text();
   let data;
   try {
     data = JSON.parse(text);
   } catch {
-    data = { raw: text };
+    data = { ok: false, code: `HTTP_${res.status}`, error: text.trim() || `HTTP ${res.status}` };
   }
   return { status: res.status, ok: res.ok, data };
+}
+
+function finalizeResult(action, res) {
+  const succeeded = Boolean(res && res.ok && res.data && res.data.ok === true);
+  if (succeeded) {
+    console.log(JSON.stringify(res.data, null, 2));
+    process.exit(0);
+  }
+
+  const raw = res && res.data && typeof res.data === "object" ? res.data : {};
+  const httpStatus = res?.status ?? 0;
+  const code = raw.code || (httpStatus ? `HTTP_${httpStatus}` : "SEND_FAILED");
+  const errorMsg = raw.error || raw.message || raw.errmsg || `Request failed with HTTP ${httpStatus}`;
+  const payload = {
+    ...raw,
+    ok: false,
+    action,
+    http_status: httpStatus,
+    code,
+    error: errorMsg,
+  };
+  console.log(JSON.stringify(payload, null, 2));
+  const replayNote = payload.queued_replay ? " (queued_replay=true)" : "";
+  console.error(`wx-push: ${action} failed [code=${code}, http=${httpStatus}] ${errorMsg}${replayNote}`);
+  process.exit(1);
 }
 
 async function main() {
@@ -224,42 +303,48 @@ async function main() {
 
   if (cmd === "status") {
     const res = await apiJson(cfg, "status", "GET");
-    console.log(JSON.stringify(res.data, null, 2));
-    process.exit(res.ok && res.data.ok ? 0 : 1);
+    finalizeResult("status", res);
   }
 
   if (cmd === "text") {
     const text = opts.stdin ? await readStdin() : opts.positional.join(" ");
     if (!text) {
-      throw new Error("Message text is required.");
+      throw new PushError("INVALID_ARGS", "Message text is required.");
     }
     const res = await apiJson(cfg, "text", "POST", { text });
-    console.log(JSON.stringify(res.data, null, 2));
-    process.exit(res.ok && res.data.ok ? 0 : 1);
+    finalizeResult("text", res);
   }
 
   if (cmd === "file") {
     const filePath = opts.positional[0];
     if (!filePath) {
-      throw new Error("File path is required.");
+      throw new PushError("INVALID_ARGS", "File path is required.");
     }
     if (!fs.existsSync(filePath)) {
-      throw new Error(`File does not exist: ${filePath}`);
+      throw new PushError("FILE_NOT_FOUND", `File does not exist: ${filePath}`);
     }
     const filename = opts.name || path.basename(filePath);
     const useDirect = cfg.direct_cdn && !opts.viaServer;
     const res = useDirect
       ? await pushFileDirectCDN(cfg, filePath, filename, opts.as || "auto", opts.caption || "")
       : await pushFileViaServer(cfg, filePath, filename, opts.as || "auto", opts.caption || "");
-    console.log(JSON.stringify(res.data, null, 2));
-    process.exit(res.ok && res.data.ok ? 0 : 1);
+    finalizeResult("file", res);
   }
 
-  printUsage();
-  process.exit(1);
+  throw new PushError("INVALID_ARGS", `Unknown command: ${cmd}`);
 }
 
 main().catch((err) => {
-  console.error(JSON.stringify({ ok: false, error: err.message }));
+  const code = err instanceof PushError ? err.code : "UNEXPECTED_ERROR";
+  const message = err?.message || String(err);
+  const extra = err instanceof PushError ? err.extra : {};
+  const payload = {
+    ok: false,
+    code,
+    error: message,
+    ...extra,
+  };
+  console.log(JSON.stringify(payload, null, 2));
+  console.error(`wx-push: failed [code=${code}] ${message}`);
   process.exit(1);
 });
