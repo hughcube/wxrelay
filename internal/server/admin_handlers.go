@@ -24,7 +24,6 @@ func (s *Server) registerAdminRoutes() {
 	s.adminMux.HandleFunc("/api/login/status", s.handleAdminLoginStatus)
 	s.adminMux.HandleFunc("/api/logout", s.handleAdminLogout)
 	s.adminMux.HandleFunc("/api/chat-key/rotate", s.handleAdminRotateChatKey)
-	s.adminMux.HandleFunc("/api/push-prefix/rotate", s.handleAdminRotatePushPrefix)
 	s.adminMux.HandleFunc("/api/push-keys", s.handleAdminPushKeys)
 	s.adminMux.HandleFunc("/api/push-keys/", s.handleAdminPushKeyItem)
 	s.adminMux.HandleFunc("/api/settings/pending-replay", s.handleAdminPendingReplay)
@@ -129,20 +128,6 @@ func (s *Server) handleAdminRotateChatKey(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "chat_key": key})
-}
-
-func (s *Server) handleAdminRotatePushPrefix(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	log.Printf("[admin] actor=%q rotated push_path_prefix", adminActor(r))
-	prefix, err := s.hub.Store().RotatePushPathPrefix()
-	if err != nil {
-		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "push_prefix": prefix})
 }
 
 func (s *Server) handleAdminPushKeys(w http.ResponseWriter, r *http.Request) {

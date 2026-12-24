@@ -20,8 +20,8 @@
   - **零斜杠指令截胡、零强制前缀污染**，发出的消息与文件保持干净原文，方便直接转发。
   - 自动吞掉下游主聊天的 `notifystop`，防止重启聊天 Harness 误杀整个代理的保活接收态。
   - 基于代际号（Epoch）的单活平滑接管机制：网络闪断/切换零等待，双开误操作时向旧连接返回 `409 Conflict` 并检测防乒乓告警。
-- **高随机自定义推送路径（`/<RANDOM_PUSH_PREFIX>/*`）**：
-  - 首次启动自动生成 144-bit 熵高随机路径前缀（如 `/p_7kQ9xM2v...`），彻底避免路径冲突与公网扫描。
+- **零冲突固定随机推送路径（`/p_9f3c7a1e8b4d2f60/*`）**：
+  - 内置固定随机路径前缀（`/p_9f3c7a1e8b4d2f60/*`），无需额外配置前缀，天然避免与腾讯 `/ilink/*` 路由冲突。
   - 同时支持**服务端一键代传（`/file`）**与**客户端直传腾讯 CDN（`/media/presign` + `/media/send`，中转服务器 0 文件带宽占用）**。
   - 共享下行串行队列：主聊天回复高优先级插队，多 Agent 并发推送温和节流防限流。
 - **严格三钥隔离**：
@@ -115,17 +115,17 @@ wxrelay chat-key-rotate       # 命令行轮换 CHAT_KEY
 }
 ```
 
-### 多 Agent 推送通道（`/<RANDOM_PUSH_PREFIX>/*`）
+### 多 Agent 推送通道（`/p_9f3c7a1e8b4d2f60/*`）
 
 携带 `Authorization: Bearer <PUSH_KEY>`：
 
 | 方法与路径 | 说明 |
 | :--- | :--- |
-| `GET /<PREFIX>/status` | 查询登录状态、`context_token` 距上次刷新秒数、主聊天在线态、待补发数 |
-| `POST /<PREFIX>/text` | 推送干净纯文本：`{"text": "内容", "to_user_id": "可选"}` |
-| `POST /<PREFIX>/file` | 服务端代传 `multipart/form-data`（字段 `file`，可选 `filename`、`as_type=auto\|image\|file`、`caption`） |
-| `POST /<PREFIX>/media/presign` | 申请腾讯 CDN 预签名上传地址，供客户端加密直传（服务器 0 文件带宽） |
-| `POST /<PREFIX>/media/send` | 发送客户端已直传 CDN 的 `file_item` / `image_item` |
+| `GET /p_9f3c7a1e8b4d2f60/status` | 查询登录状态、`context_token` 距上次刷新秒数、主聊天在线态、待补发数 |
+| `POST /p_9f3c7a1e8b4d2f60/text` | 推送干净纯文本：`{"text": "内容", "to_user_id": "可选"}` |
+| `POST /p_9f3c7a1e8b4d2f60/file` | 服务端代传 `multipart/form-data`（字段 `file`，可选 `filename`、`as_type=auto\|image\|file`、`caption`） |
+| `POST /p_9f3c7a1e8b4d2f60/media/presign` | 申请腾讯 CDN 预签名上传地址，供客户端加密直传（服务器 0 文件带宽） |
+| `POST /p_9f3c7a1e8b4d2f60/media/send` | 发送客户端已直传 CDN 的 `file_item` / `image_item` |
 
 ---
 
@@ -135,7 +135,7 @@ wxrelay chat-key-rotate       # 命令行轮换 CHAT_KEY
 
 ```json
 {
-  "push_url": "https://api.wxrelay.example.com/p_your_random_prefix",
+  "base_url": "https://api.wxrelay.example.com",
   "push_key": "push_your_push_key",
   "direct_cdn": true
 }

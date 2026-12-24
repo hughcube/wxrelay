@@ -44,7 +44,7 @@ func setupTestEnv(t *testing.T, upstreamHandler http.HandlerFunc) (*Server, *rel
 		PendingReplayMaxItems: 10,
 	}
 
-	st, err := store.Open(cfg.DataDir, cfg.MasterKey, "")
+	st, err := store.Open(cfg.DataDir, cfg.MasterKey)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

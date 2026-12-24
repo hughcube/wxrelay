@@ -9,14 +9,14 @@ import (
 
 func TestStoreEncryptionAndKeys(t *testing.T) {
 	dir := t.TempDir()
-	st, err := Open(dir, "test-master-secret-key", "")
+	st, err := Open(dir, "test-master-secret-key")
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
 
 	prefix := st.PushPathPrefix()
-	if !strings.HasPrefix(prefix, "p_") || len(prefix) < 20 {
-		t.Fatalf("unexpected random push prefix: %q", prefix)
+	if prefix != FixedPushPathPrefix {
+		t.Fatalf("unexpected push prefix: got %q want %q", prefix, FixedPushPathPrefix)
 	}
 
 	chatKey, created, err := st.EnsureChatKey()
@@ -72,7 +72,7 @@ func TestStoreEncryptionAndKeys(t *testing.T) {
 	}
 
 	// Re-open with same master key
-	st2, err := Open(dir, "test-master-secret-key", "")
+	st2, err := Open(dir, "test-master-secret-key")
 	if err != nil {
 		t.Fatalf("re-open failed: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestStoreEncryptionAndKeys(t *testing.T) {
 	}
 
 	// Wrong master key must fail to decrypt
-	if _, err := Open(dir, "wrong-master-key", ""); err == nil {
+	if _, err := Open(dir, "wrong-master-key"); err == nil {
 		t.Fatal("expected error when opening with wrong master key")
 	}
 }

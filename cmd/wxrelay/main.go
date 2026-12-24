@@ -22,7 +22,7 @@ import (
 
 func main() {
 	cfg := config.Load()
-	st, err := store.Open(cfg.DataDir, cfg.MasterKey, cfg.PushPathPrefix)
+	st, err := store.Open(cfg.DataDir, cfg.MasterKey)
 	if err != nil {
 		log.Fatalf("open store failed: %v", err)
 	}

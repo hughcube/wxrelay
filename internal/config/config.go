@@ -13,7 +13,6 @@ type Config struct {
 	AdminHost             string
 	DataDir               string
 	MasterKey             string
-	PushPathPrefix        string
 	AdminRequireMTLS      bool
 	AdminDevToken         string
 	ILinkBaseURL          string
@@ -52,7 +51,6 @@ func Load() Config {
 		AdminHost:             normalizeHost(envString("ADMIN_HOST", "")),
 		DataDir:               envString("DATA_DIR", "./data"),
 		MasterKey:             strings.TrimSpace(os.Getenv("MASTER_KEY")),
-		PushPathPrefix:        strings.Trim(strings.TrimSpace(os.Getenv("PUSH_PATH_PREFIX")), "/"),
 		AdminRequireMTLS:      envBool("ADMIN_REQUIRE_MTLS", true),
 		AdminDevToken:         strings.TrimSpace(os.Getenv("ADMIN_DEV_TOKEN")),
 		ILinkBaseURL:          strings.TrimRight(envString("ILINK_BASE_URL", "https://ilinkai.weixin.qq.com"), "/"),

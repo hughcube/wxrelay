@@ -9,11 +9,11 @@ description: 当需要将任务结果、提醒文案、或本地生成的文件/
 
 ## 前置配置（用户侧一次配置）
 
-脚本默认读取 `~/.config/wxrelay/config.json`（也可通过 `WXRELAY_CONFIG` 或 `WXRELAY_PUSH_URL` + `WXRELAY_PUSH_KEY` 覆盖）：
+脚本默认读取 `~/.config/wxrelay/config.json`（也可通过 `WXRELAY_CONFIG` 或 `WXRELAY_BASE_URL` + `WXRELAY_PUSH_KEY` 覆盖）：
 
 ```json
 {
-  "push_url": "https://api.wxrelay.example.com/<your_random_prefix>",
+  "base_url": "https://api.wxrelay.example.com",
   "push_key": "push_<your_push_key>",
   "direct_cdn": true
 }

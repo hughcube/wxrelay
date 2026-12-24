@@ -20,8 +20,8 @@ It solves the exclusive long-polling lock (`getupdates`) of personal WeChat Claw
   - Zero slash-command hijacking, zero forced prefixes on outbound messages (clean messages ready to forward to WeChat contacts).
   - Swallows downstream `notifystop` calls so restarting a chat harness never kills the proxy's upstream liveness.
   - Epoch-based single-active-poller takeover (`409 Conflict` to superseded pollers + anti-ping-pong conflict detection).
-- **High-Entropy Random Push Endpoints (`/<RANDOM_PUSH_PREFIX>/*`)**:
-  - Auto-generates a 144-bit random URL path prefix on first boot to eliminate path collisions and prevent scanning.
+- **Collision-Free Fixed Push Endpoints (`/p_9f3c7a1e8b4d2f60/*`)**:
+  - Uses a built-in random path prefix (`/p_9f3c7a1e8b4d2f60/*`) to avoid collisions with Tencent `/ilink/*` routes without requiring any extra path configuration.
   - Supports both **server-side multipart upload** (`/file`) and **client-direct Tencent CDN upload** (`/media/presign` + `/media/send`, consuming **zero file bandwidth** on your relay server).
   - Shared serialized outbound queue with priority for chat responses and throttling for concurrent background pushes.
 - **Strict Credential Isolation**:
@@ -115,17 +115,17 @@ Authenticate with `Authorization: Bearer <CHAT_KEY>`. Point your OpenClaw `openc
 }
 ```
 
-### Multi-Agent Push Channel (`/<RANDOM_PUSH_PREFIX>/*`)
+### Multi-Agent Push Channel (`/p_9f3c7a1e8b4d2f60/*`)
 
 Authenticate with `Authorization: Bearer <PUSH_KEY>`.
 
 | Method & Path | Description |
 | :--- | :--- |
-| `GET /<PREFIX>/status` | Returns login state, `context_token` age, chat harness online state, and pending replay count |
-| `POST /<PREFIX>/text` | Push clean plain text: `{"text": "Hello", "to_user_id": "(optional)"}` |
-| `POST /<PREFIX>/file` | Server-assisted `multipart/form-data` upload (`file`, optional `filename`, `as_type=auto\|image\|file`, `caption`) |
-| `POST /<PREFIX>/media/presign` | Get Tencent CDN presigned upload URL for direct client-side encrypted upload (zero relay bandwidth) |
-| `POST /<PREFIX>/media/send` | Deliver pre-uploaded `CDNMedia` items (`file_item` / `image_item`) with cached `context_token` |
+| `GET /p_9f3c7a1e8b4d2f60/status` | Returns login state, `context_token` age, chat harness online state, and pending replay count |
+| `POST /p_9f3c7a1e8b4d2f60/text` | Push clean plain text: `{"text": "Hello", "to_user_id": "(optional)"}` |
+| `POST /p_9f3c7a1e8b4d2f60/file` | Server-assisted `multipart/form-data` upload (`file`, optional `filename`, `as_type=auto\|image\|file`, `caption`) |
+| `POST /p_9f3c7a1e8b4d2f60/media/presign` | Get Tencent CDN presigned upload URL for direct client-side encrypted upload (zero relay bandwidth) |
+| `POST /p_9f3c7a1e8b4d2f60/media/send` | Deliver pre-uploaded `CDNMedia` items (`file_item` / `image_item`) with cached `context_token` |
 
 ---
 
@@ -135,7 +135,7 @@ Configure `~/.config/wxrelay/config.json`:
 
 ```json
 {
-  "push_url": "https://api.wxrelay.example.com/p_your_random_prefix",
+  "base_url": "https://api.wxrelay.example.com",
   "push_key": "push_your_push_key",
   "direct_cdn": true
 }
@@ -176,7 +176,6 @@ WeChat's iLink protocol has two distinct expiration states:
 | `ADMIN_HOST` | *(empty)* | Allowed `Host` for the Admin Console |
 | `DATA_DIR` | `./data` | Directory for encrypted `state.json` |
 | `MASTER_KEY` | *(auto)* | AES-256-GCM master key for `bot_token` encryption |
-| `PUSH_PATH_PREFIX` | *(auto random)* | Custom high-entropy path prefix for Push APIs |
 | `ADMIN_REQUIRE_MTLS` | `true` | Require `X-SSL-Client-Verify: SUCCESS` on Admin routes |
 | `ADMIN_DEV_TOKEN` | *(empty)* | Fallback bearer token when `ADMIN_REQUIRE_MTLS=false` |
 | `SEND_MIN_INTERVAL_MS` | `300` | Minimum interval between outbound WeChat sends |

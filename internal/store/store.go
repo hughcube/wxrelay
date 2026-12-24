@@ -48,9 +48,10 @@ type PushKeyView struct {
 	UseCount   int64  `json:"use_count"`
 }
 
+const FixedPushPathPrefix = "p_9f3c7a1e8b4d2f60"
+
 type persistedState struct {
 	Version              int                       `json:"version"`
-	PushPathPrefix       string                    `json:"push_path_prefix"`
 	ChatKeyHash          string                    `json:"chat_key_hash"`
 	ChatKeyPrefix        string                    `json:"chat_key_prefix"`
 	ChatKeyRotatedAt     int64                     `json:"chat_key_rotated_at"`
@@ -68,16 +69,15 @@ type persistedState struct {
 }
 
 type Store struct {
-	mu           sync.RWMutex
-	dataDir      string
-	statePath    string
-	masterKey    [32]byte
-	state        persistedState
-	botToken     string // decrypted in-memory copy
-	envPrefixSet bool
+	mu        sync.RWMutex
+	dataDir   string
+	statePath string
+	masterKey [32]byte
+	state     persistedState
+	botToken  string // decrypted in-memory copy
 }
 
-func Open(dataDir, masterKeyRaw, envPushPrefix string) (*Store, error) {
+func Open(dataDir, masterKeyRaw string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
@@ -88,37 +88,17 @@ func Open(dataDir, masterKeyRaw, envPushPrefix string) (*Store, error) {
 	}
 
 	s := &Store{
-		dataDir:      dataDir,
-		statePath:    filepath.Join(dataDir, "state.json"),
-		masterKey:    mk,
-		envPrefixSet: envPushPrefix != "",
+		dataDir:   dataDir,
+		statePath: filepath.Join(dataDir, "state.json"),
+		masterKey: mk,
 	}
 
 	if err := s.load(); err != nil {
 		return nil, err
 	}
 
-	changed := false
-	if envPushPrefix != "" {
-		if s.state.PushPathPrefix != envPushPrefix {
-			s.state.PushPathPrefix = envPushPrefix
-			changed = true
-		}
-	} else if s.state.PushPathPrefix == "" {
-		prefix, err := generateRandomPrefix()
-		if err != nil {
-			return nil, err
-		}
-		s.state.PushPathPrefix = prefix
-		changed = true
-	}
-
 	if s.state.PushKeys == nil {
 		s.state.PushKeys = make(map[string]*PushKeyRecord)
-		changed = true
-	}
-
-	if changed {
 		if err := s.saveLocked(); err != nil {
 			return nil, err
 		}
@@ -147,14 +127,6 @@ func resolveMasterKey(dataDir, raw string) ([32]byte, error) {
 	}
 	out = sha256.Sum256([]byte(raw))
 	return out, nil
-}
-
-func generateRandomPrefix() (string, error) {
-	buf := make([]byte, 18) // 144-bit entropy -> 24 base64url chars
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	return "p_" + base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
 func generateSecret(prefix string, byteLen int) (string, error) {
@@ -279,26 +251,7 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 // ── Push Path Prefix ───────────────────────────────────────
 
 func (s *Store) PushPathPrefix() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.state.PushPathPrefix
-}
-
-func (s *Store) RotatePushPathPrefix() (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.envPrefixSet {
-		return "", errors.New("PUSH_PATH_PREFIX is locked by environment variable")
-	}
-	prefix, err := generateRandomPrefix()
-	if err != nil {
-		return "", err
-	}
-	s.state.PushPathPrefix = prefix
-	if err := s.saveLocked(); err != nil {
-		return "", err
-	}
-	return prefix, nil
+	return FixedPushPathPrefix
 }
 
 // ── Chat Key (for /ilink/bot/*) ────────────────────────────

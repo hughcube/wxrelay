@@ -86,7 +86,6 @@
       自定义随机推送通道 (Push Keys)
       <div class="row">
         <button class="sec sm" onclick="toggleReplay()" id="btnReplay">内存暂存补发：-</button>
-        <button class="sec sm" onclick="rotatePrefix()">更换随机路径</button>
       </div>
     </h2>
     <div class="muted" style="margin-bottom:10px">Push Base URL：<code id="pushEndpoint">-</code></div>
@@ -258,8 +257,8 @@ async function createPushKey() {
   try {
     const d = await api('/api/push-keys', { method: 'POST', body: JSON.stringify({ name }) });
     document.getElementById('newKeyName').value = '';
-    const ep = (overviewData && overviewData.push_endpoint) || '';
-    const cfgJson = JSON.stringify({ push_url: ep, push_key: d.secret, direct_cdn: true }, null, 2);
+    const origin = (overviewData && overviewData.api_origin) || 'https://api.wxrelay.example.com';
+    const cfgJson = JSON.stringify({ base_url: origin, push_key: d.secret, direct_cdn: true }, null, 2);
     const box = document.getElementById('pushKeyOnce');
     box.style.display = 'block';
     box.innerHTML = `<strong>已创建 [${escapeHtml(d.key.name)}]（明文 Key 仅展示这一次）：</strong>
@@ -281,15 +280,6 @@ async function deletePushKey(id, name) {
   if (!confirm('确认永久吊销 Push Key [' + name + ']？')) return;
   try {
     await api('/api/push-keys/' + id, { method: 'DELETE' });
-    loadOverview();
-  } catch (e) { toast(e.message); }
-}
-
-async function rotatePrefix() {
-  if (!confirm('确认更换自定义随机推送路径？所有客户端配置需同步更新。')) return;
-  try {
-    await api('/api/push-prefix/rotate', { method: 'POST' });
-    toast('随机路径已更换');
     loadOverview();
   } catch (e) { toast(e.message); }
 }

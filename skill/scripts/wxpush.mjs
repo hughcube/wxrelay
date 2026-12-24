@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 const DEFAULT_CONFIG_PATH = path.join(os.homedir(), ".config", "wxrelay", "config.json");
+const FIXED_PUSH_PREFIX = "p_9f3c7a1e8b4d2f60";
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]);
 
 function printUsage() {
@@ -43,13 +44,21 @@ function parseArgs(argv) {
   return { cmd, opts };
 }
 
+function resolvePushURL(baseOrPushUrl) {
+  const cleaned = String(baseOrPushUrl).replace(/\/+$/, "");
+  if (cleaned.endsWith("/" + FIXED_PUSH_PREFIX)) {
+    return cleaned;
+  }
+  return `${cleaned}/${FIXED_PUSH_PREFIX}`;
+}
+
 function loadConfig(customPath) {
   const cfgPath = customPath || process.env.WXRELAY_CONFIG || DEFAULT_CONFIG_PATH;
-  const envUrl = process.env.WXRELAY_PUSH_URL;
+  const envBase = process.env.WXRELAY_BASE_URL || process.env.WXRELAY_PUSH_URL;
   const envKey = process.env.WXRELAY_PUSH_KEY;
-  if (envUrl && envKey) {
+  if (envBase && envKey) {
     return {
-      push_url: envUrl.replace(/\/+$/, ""),
+      push_url: resolvePushURL(envBase),
       push_key: envKey.trim(),
       direct_cdn: process.env.WXRELAY_DIRECT_CDN !== "false",
     };
@@ -58,11 +67,12 @@ function loadConfig(customPath) {
     throw new Error(`Config not found: ${cfgPath}. Please create it from config.example.json.`);
   }
   const raw = JSON.parse(fs.readFileSync(cfgPath, "utf-8"));
-  if (!raw.push_url || !raw.push_key) {
-    throw new Error(`Invalid config in ${cfgPath}: push_url and push_key are required.`);
+  const urlVal = raw.base_url || raw.push_url;
+  if (!urlVal || !raw.push_key) {
+    throw new Error(`Invalid config in ${cfgPath}: base_url and push_key are required.`);
   }
   return {
-    push_url: String(raw.push_url).replace(/\/+$/, ""),
+    push_url: resolvePushURL(urlVal),
     push_key: String(raw.push_key).trim(),
     direct_cdn: raw.direct_cdn !== false,
   };
