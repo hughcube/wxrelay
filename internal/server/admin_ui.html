@@ -77,7 +77,7 @@
         <button class="danger sm" onclick="logoutWeChat()">解绑微信</button>
       </div>
     </h2>
-    <div class="muted">仅允许 1 个主聊天 Harness（OpenClaw / dsh）接入，100% 原始透传无损。当前 Key 前缀：<code id="chatKeyPrefix">-</code></div>
+    <div class="muted">仅允许 1 个主聊天 Harness（OpenClaw / Octop / dsh）接入，100% 原始透传无损。Bot ID：<code id="botIdText">-</code> ｜ Key 前缀：<code id="chatKeyPrefix">-</code></div>
     <div id="chatKeyOnce" class="secret-box" style="display:none"></div>
   </div>
 
@@ -172,6 +172,7 @@ async function loadOverview() {
     }
 
     document.getElementById('stQueue').textContent = st.pending_replay_count + ' 暂存 / ' + st.send_queue_depth + ' 排队';
+    document.getElementById('botIdText').textContent = st.bot_id || '-';
     document.getElementById('chatKeyPrefix').textContent = d.chat_key_meta.prefix || '-';
     document.getElementById('pushEndpoint').textContent = d.push_endpoint;
     document.getElementById('btnReplay').textContent = '内存暂存补发：' + (st.pending_replay_enabled ? '开启' : '关闭');
@@ -263,7 +264,7 @@ async function createPushKey() {
     box.style.display = 'block';
     box.innerHTML = `<strong>已创建 [${escapeHtml(d.key.name)}]（明文 Key 仅展示这一次）：</strong>
       <pre>${escapeHtml(d.secret)}</pre>
-      <div class="muted" style="margin-top:6px">写入 <code>~/.config/wxrelay/config.json</code>：</div>
+      <div class="muted" style="margin-top:6px">写入 <code>~/.config/wx/config.json</code>：</div>
       <pre>${escapeHtml(cfgJson)}</pre>`;
     loadOverview();
   } catch (e) { toast(e.message); }
@@ -305,8 +306,19 @@ async function logoutWeChat() {
 async function sendTestText() {
   const text = document.getElementById('testMsg').value.trim();
   try {
-    const d = await api('/api/test/text', { method: 'POST', body: JSON.stringify({ text }) });
-    toast(d.ok ? '微信测试消息已发送' : ('未送达：' + (d.message || d.code)));
+    const res = await fetch('/api/test/text', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text })
+    });
+    const d = await res.json().catch(() => ({}));
+    if (res.ok && d.ok) {
+      toast('微信测试消息已发送');
+    } else if (d.queued_replay) {
+      toast('已暂存待补发：请在微信给 ClawBot 发任意 1 条消息（如 1）刷新后将自动补发');
+    } else {
+      toast('未送达：' + (d.message || d.error || d.code || ('HTTP ' + res.status)));
+    }
     loadOverview();
   } catch (e) { toast('发送失败：' + e.message); }
 }

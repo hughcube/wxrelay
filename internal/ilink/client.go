@@ -307,8 +307,15 @@ func (c *Client) NotifyStop(ctx context.Context, baseURL, token string) (*BaseRe
 	return &resp, nil
 }
 
-func (c *Client) GetConfig(ctx context.Context, baseURL, token string) (*BaseResponse, error) {
-	raw, err := c.postJSON(ctx, baseURL, "/ilink/bot/getconfig", token, map[string]any{})
+func (c *Client) GetConfig(ctx context.Context, baseURL, token, ilinkUserID, contextToken string) (*BaseResponse, error) {
+	payload := map[string]any{}
+	if ilinkUserID != "" {
+		payload["ilink_user_id"] = ilinkUserID
+	}
+	if contextToken != "" {
+		payload["context_token"] = contextToken
+	}
+	raw, err := c.postJSON(ctx, baseURL, "/ilink/bot/getconfig", token, payload)
 	if err != nil {
 		return nil, err
 	}

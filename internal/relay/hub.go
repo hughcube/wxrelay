@@ -319,6 +319,7 @@ func (h *Hub) runUpstreamPoller(ctx context.Context, done chan struct{}) {
 
 			// Forward unmodified raw JSON bytes to the active chat harness (if any)
 			if len(meta.Msgs) > 0 {
+				log.Printf("[upstream] getupdates received %d msg(s), context_token_refreshed=%v", len(meta.Msgs), refreshed)
 				h.enqueueForChatHarness(raw)
 			}
 		}
@@ -334,8 +335,9 @@ func (h *Hub) runHeartbeat(ctx context.Context, baseURL, token string) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			userID, ctxTok, _ := h.store.GetContextToken()
 			hbCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			resp, err := h.ilink.GetConfig(hbCtx, baseURL, token)
+			resp, err := h.ilink.GetConfig(hbCtx, baseURL, token, userID, ctxTok)
 			cancel()
 
 			ok := err == nil && (resp == nil || resp.Ret == 0)
@@ -350,6 +352,8 @@ func (h *Hub) runHeartbeat(ctx context.Context, baseURL, token string) {
 			}
 			if err != nil {
 				log.Printf("[upstream] heartbeat getconfig error: %v", err)
+			} else if resp != nil && resp.Ret != 0 {
+				log.Printf("[upstream] heartbeat getconfig ret=%d errcode=%d errmsg=%s", resp.Ret, resp.ErrCode, resp.ErrMsg)
 			}
 		}
 	}

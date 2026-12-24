@@ -103,9 +103,11 @@ func (s *Server) handleILinkProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		status, ct, respBody, err := s.hub.ProxyRawPost(r.Context(), r.URL.Path, rawBody)
 		if err != nil {
+			log.Printf("[ilink] passthrough path=%s err=%v", r.URL.Path, err)
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ret": -502, "errmsg": err.Error()})
 			return
 		}
+		log.Printf("[ilink] passthrough path=%s status=%d", r.URL.Path, status)
 		if ct == "" {
 			ct = "application/json; charset=utf-8"
 		}
