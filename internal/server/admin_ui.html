@@ -38,6 +38,10 @@
   .qr-box { text-align: center; padding: 14px; background: #0b1220; border-radius: 10px; margin-top: 12px; }
   .qr-box img { background: #fff; padding: 10px; border-radius: 8px; max-width: 220px; }
   .muted { color: var(--muted); font-size: 12px; }
+  .key-wrap { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; max-width: 100%; }
+  .key-code { user-select: all; word-break: break-all; display: inline-block; max-width: 100%; }
+  button.icon-btn { background: transparent; border: 1px solid var(--border); color: var(--muted); padding: 3px 6px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; line-height: 1; }
+  button.icon-btn:hover { color: var(--text); border-color: var(--primary); opacity: 1; }
   .toast { position: fixed; right: 20px; bottom: 20px; background: #0b1220; border: 1px solid var(--primary); padding: 10px 16px; border-radius: 8px; display: none; z-index: 99; }
 </style>
 </head>
@@ -73,11 +77,13 @@
     <h2>
       主聊天通道 (/ilink/bot/*)
       <div class="row">
+        <button class="sec sm" onclick="copyChatKey()">复制 CHAT_KEY</button>
         <button class="sec sm" onclick="rotateChatKey()">轮换 CHAT_KEY</button>
         <button class="danger sm" onclick="logoutWeChat()">解绑微信</button>
       </div>
     </h2>
-    <div class="muted">仅允许 1 个主聊天 Harness（OpenClaw / Octop / dsh）接入，100% 原始透传无损。Bot ID：<code id="botIdText">-</code> ｜ Key 前缀：<code id="chatKeyPrefix">-</code></div>
+    <div class="muted" style="margin-bottom:6px">仅允许 1 个主聊天 Harness（OpenClaw / Octop / dsh）接入，100% 原始透传无损。Bot ID：<code id="botIdText">-</code></div>
+    <div class="muted">当前 CHAT_KEY：<span class="key-wrap"><code id="chatKeyValue" class="key-code">-</code><button id="btnChatEye" class="icon-btn" style="display:none" onclick="toggleChatKeyVis()" title="显示/隐藏明文" aria-label="显示/隐藏 CHAT_KEY 明文"></button></span></div>
     <div id="chatKeyOnce" class="secret-box" style="display:none"></div>
   </div>
 
@@ -95,7 +101,7 @@
     </div>
     <div id="pushKeyOnce" class="secret-box" style="display:none"></div>
     <table>
-      <thead><tr><th>备注名</th><th>前缀</th><th>调用次数</th><th>最近使用</th><th>状态</th><th>操作</th></tr></thead>
+      <thead><tr><th>备注名</th><th>Push Key</th><th>调用次数</th><th>最近使用</th><th>状态</th><th>操作</th></tr></thead>
       <tbody id="pushKeyRows"></tbody>
     </table>
   </div>
@@ -115,6 +121,75 @@
 <script>
 let overviewData = null;
 let qrTimer = null;
+let showChatKey = false;
+const revealedPushKeys = new Set();
+
+const EYE_OPEN_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+const EYE_OFF_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+
+function maskSecret(s) {
+  if (!s) return '-';
+  if (s.length <= 16) return s.slice(0, 6) + '••••••••';
+  return s.slice(0, 12) + '••••••••••••••••••••' + s.slice(-4);
+}
+
+function renderChatKey() {
+  const chatKeyEl = document.getElementById('chatKeyValue');
+  const eyeBtn = document.getElementById('btnChatEye');
+  const meta = overviewData && overviewData.chat_key_meta;
+  if (meta && meta.secret) {
+    chatKeyEl.textContent = showChatKey ? meta.secret : maskSecret(meta.secret);
+    eyeBtn.style.display = 'inline-flex';
+    eyeBtn.innerHTML = showChatKey ? EYE_OFF_SVG : EYE_OPEN_SVG;
+    eyeBtn.title = showChatKey ? '隐藏明文' : '显示明文';
+  } else {
+    eyeBtn.style.display = 'none';
+    chatKeyEl.textContent = (meta && meta.prefix ? meta.prefix + '（旧版仅存哈希，轮换后可明文查看）' : '-');
+  }
+}
+
+function toggleChatKeyVis() {
+  showChatKey = !showChatKey;
+  renderChatKey();
+}
+
+function togglePushKeyVis(id) {
+  if (revealedPushKeys.has(id)) revealedPushKeys.delete(id);
+  else revealedPushKeys.add(id);
+  renderPushKeysTable();
+}
+
+function renderPushKeysTable() {
+  const tbody = document.getElementById('pushKeyRows');
+  tbody.innerHTML = '';
+  const list = (overviewData && overviewData.push_keys) || [];
+  for (const k of list) {
+    const revealed = revealedPushKeys.has(k.id);
+    const keyDisplay = k.secret
+      ? `<span class="key-wrap"><code class="key-code">${escapeHtml(revealed ? k.secret : maskSecret(k.secret))}</code><button class="icon-btn" onclick="togglePushKeyVis('${k.id}')" title="${revealed ? '隐藏明文' : '显示明文'}" aria-label="显示/隐藏 Push Key 明文">${revealed ? EYE_OFF_SVG : EYE_OPEN_SVG}</button></span>`
+      : `<code>${escapeHtml(k.prefix)}</code> <span class="muted">(旧版仅存哈希)</span>`;
+    const copyBtns = k.secret
+      ? `<button class="sec sm" onclick="copyPushKey('${k.id}')">复制 Key</button>
+         <button class="sec sm" onclick="copyPushConfig('${k.id}')">复制配置</button>`
+      : '';
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${escapeHtml(k.name)}</td>
+      <td>${keyDisplay}</td>
+      <td>${k.use_count}</td>
+      <td>${fmtTime(k.last_used_at)}</td>
+      <td><span class="badge ${k.enabled ? 'ok' : 'danger'}">${k.enabled ? '启用' : '停用'}</span></td>
+      <td class="row">
+        ${copyBtns}
+        <button class="sec sm" onclick="togglePushKey('${k.id}', ${!k.enabled})">${k.enabled ? '停用' : '启用'}</button>
+        <button class="danger sm" onclick="deletePushKey('${k.id}', '${escapeHtml(k.name)}')">吊销</button>
+      </td>`;
+    tbody.appendChild(tr);
+  }
+  if (!list.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="muted">暂无 Push Key，请在上方创建一个。</td></tr>';
+  }
+}
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -173,29 +248,10 @@ async function loadOverview() {
 
     document.getElementById('stQueue').textContent = st.pending_replay_count + ' 暂存 / ' + st.send_queue_depth + ' 排队';
     document.getElementById('botIdText').textContent = st.bot_id || '-';
-    document.getElementById('chatKeyPrefix').textContent = d.chat_key_meta.prefix || '-';
+    renderChatKey();
     document.getElementById('pushEndpoint').textContent = d.push_endpoint;
     document.getElementById('btnReplay').textContent = '内存暂存补发：' + (st.pending_replay_enabled ? '开启' : '关闭');
-
-    const tbody = document.getElementById('pushKeyRows');
-    tbody.innerHTML = '';
-    for (const k of (d.push_keys || [])) {
-      const tr = document.createElement('tr');
-      tr.innerHTML = `
-        <td>${escapeHtml(k.name)}</td>
-        <td><code>${escapeHtml(k.prefix)}</code></td>
-        <td>${k.use_count}</td>
-        <td>${fmtTime(k.last_used_at)}</td>
-        <td><span class="badge ${k.enabled ? 'ok' : 'danger'}">${k.enabled ? '启用' : '停用'}</span></td>
-        <td class="row">
-          <button class="sec sm" onclick="togglePushKey('${k.id}', ${!k.enabled})">${k.enabled ? '停用' : '启用'}</button>
-          <button class="danger sm" onclick="deletePushKey('${k.id}', '${escapeHtml(k.name)}')">吊销</button>
-        </td>`;
-      tbody.appendChild(tr);
-    }
-    if (!d.push_keys || !d.push_keys.length) {
-      tbody.innerHTML = '<tr><td colspan="6" class="muted">暂无 Push Key，请在上方创建一个。</td></tr>';
-    }
+    renderPushKeysTable();
   } catch (e) {
     toast('加载失败：' + e.message);
   }
@@ -203,6 +259,42 @@ async function loadOverview() {
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function copyText(text, label) {
+  if (!text) return toast('无可复制内容');
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(label + ' 已复制');
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+    toast(label + ' 已复制');
+  }
+}
+
+function copyChatKey() {
+  const s = overviewData && overviewData.chat_key_meta && overviewData.chat_key_meta.secret;
+  if (!s) return toast('旧版 CHAT_KEY 仅存哈希，请先点击「轮换 CHAT_KEY」');
+  copyText(s, 'CHAT_KEY');
+}
+
+function copyPushKey(id) {
+  const k = (overviewData && overviewData.push_keys || []).find(x => x.id === id);
+  if (!k || !k.secret) return toast('该 Key 暂无明文');
+  copyText(k.secret, 'Push Key (' + k.name + ')');
+}
+
+function copyPushConfig(id) {
+  const k = (overviewData && overviewData.push_keys || []).find(x => x.id === id);
+  if (!k || !k.secret) return toast('该 Key 暂无明文');
+  const origin = (overviewData && overviewData.api_origin) || 'https://api.wxrelay.example.com';
+  const cfgJson = JSON.stringify({ base_url: origin, push_key: k.secret, direct_cdn: true }, null, 2);
+  copyText(cfgJson, '~/.config/wx/config.json 配置');
 }
 
 async function startQRLogin() {

@@ -83,6 +83,13 @@ func TestStoreEncryptionAndKeys(t *testing.T) {
 	if st2.PushPathPrefix() != prefix {
 		t.Fatalf("push prefix changed across restart: got %q want %q", st2.PushPathPrefix(), prefix)
 	}
+	if gotChat := st2.ChatKeySecret(); gotChat != chatKey {
+		t.Fatalf("reloaded chat_key secret mismatch: got %q want %q", gotChat, chatKey)
+	}
+	pks := st2.ListPushKeys()
+	if len(pks) != 1 || pks[0].Secret != pushSecret {
+		t.Fatalf("reloaded push_key secret mismatch: %+v", pks)
+	}
 
 	// Wrong master key must fail to decrypt
 	if _, err := Open(dir, "wrong-master-key"); err == nil {

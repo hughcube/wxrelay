@@ -28,20 +28,22 @@ type Credentials struct {
 }
 
 type PushKeyRecord struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Prefix     string `json:"prefix"`
-	Hash       string `json:"hash"`
-	Enabled    bool   `json:"enabled"`
-	CreatedAt  int64  `json:"created_at"`
-	LastUsedAt int64  `json:"last_used_at,omitempty"`
-	UseCount   int64  `json:"use_count"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Prefix          string `json:"prefix"`
+	Hash            string `json:"hash"`
+	EncryptedSecret string `json:"encrypted_secret,omitempty"`
+	Enabled         bool   `json:"enabled"`
+	CreatedAt       int64  `json:"created_at"`
+	LastUsedAt      int64  `json:"last_used_at,omitempty"`
+	UseCount        int64  `json:"use_count"`
 }
 
 type PushKeyView struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
 	Prefix     string `json:"prefix"`
+	Secret     string `json:"secret,omitempty"`
 	Enabled    bool   `json:"enabled"`
 	CreatedAt  int64  `json:"created_at"`
 	LastUsedAt int64  `json:"last_used_at,omitempty"`
@@ -54,6 +56,7 @@ type persistedState struct {
 	Version              int                       `json:"version"`
 	ChatKeyHash          string                    `json:"chat_key_hash"`
 	ChatKeyPrefix        string                    `json:"chat_key_prefix"`
+	EncryptedChatKey     string                    `json:"encrypted_chat_key,omitempty"`
 	ChatKeyRotatedAt     int64                     `json:"chat_key_rotated_at"`
 	PushKeys             map[string]*PushKeyRecord `json:"push_keys"`
 	EncryptedBotToken    string                    `json:"encrypted_bot_token,omitempty"`
@@ -266,8 +269,13 @@ func (s *Store) EnsureChatKey() (plaintext string, created bool, err error) {
 	if err != nil {
 		return "", false, err
 	}
+	enc, err := s.encrypt(key)
+	if err != nil {
+		return "", false, err
+	}
 	s.state.ChatKeyHash = hashToken(key)
 	s.state.ChatKeyPrefix = maskPrefix(key)
+	s.state.EncryptedChatKey = enc
 	s.state.ChatKeyRotatedAt = time.Now().Unix()
 	if err := s.saveLocked(); err != nil {
 		return "", false, err
@@ -282,8 +290,13 @@ func (s *Store) RotateChatKey() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	enc, err := s.encrypt(key)
+	if err != nil {
+		return "", err
+	}
 	s.state.ChatKeyHash = hashToken(key)
 	s.state.ChatKeyPrefix = maskPrefix(key)
+	s.state.EncryptedChatKey = enc
 	s.state.ChatKeyRotatedAt = time.Now().Unix()
 	if err := s.saveLocked(); err != nil {
 		return "", err
@@ -295,6 +308,20 @@ func (s *Store) ChatKeyMeta() (prefix string, rotatedAt int64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.state.ChatKeyPrefix, s.state.ChatKeyRotatedAt
+}
+
+func (s *Store) ChatKeySecret() string {
+	s.mu.RLock()
+	enc := s.state.EncryptedChatKey
+	s.mu.RUnlock()
+	if enc == "" {
+		return ""
+	}
+	pt, err := s.decrypt(enc)
+	if err != nil {
+		return ""
+	}
+	return pt
 }
 
 func (s *Store) ValidateChatKey(candidate string) bool {
@@ -330,15 +357,21 @@ func (s *Store) CreatePushKey(name string) (PushKeyView, string, error) {
 		return PushKeyView{}, "", err
 	}
 
+	encSecret, err := s.encrypt(secret)
+	if err != nil {
+		return PushKeyView{}, "", err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec := &PushKeyRecord{
-		ID:        id,
-		Name:      name,
-		Prefix:    maskPrefix(secret),
-		Hash:      hashToken(secret),
-		Enabled:   true,
-		CreatedAt: time.Now().Unix(),
+		ID:              id,
+		Name:            name,
+		Prefix:          maskPrefix(secret),
+		Hash:            hashToken(secret),
+		EncryptedSecret: encSecret,
+		Enabled:         true,
+		CreatedAt:       time.Now().Unix(),
 	}
 	s.state.PushKeys[id] = rec
 	if err := s.saveLocked(); err != nil {
@@ -349,6 +382,7 @@ func (s *Store) CreatePushKey(name string) (PushKeyView, string, error) {
 		ID:        rec.ID,
 		Name:      rec.Name,
 		Prefix:    rec.Prefix,
+		Secret:    secret,
 		Enabled:   rec.Enabled,
 		CreatedAt: rec.CreatedAt,
 	}, secret, nil
@@ -359,10 +393,17 @@ func (s *Store) ListPushKeys() []PushKeyView {
 	defer s.mu.RUnlock()
 	out := make([]PushKeyView, 0, len(s.state.PushKeys))
 	for _, rec := range s.state.PushKeys {
+		secret := ""
+		if rec.EncryptedSecret != "" {
+			if pt, err := s.decrypt(rec.EncryptedSecret); err == nil {
+				secret = pt
+			}
+		}
 		out = append(out, PushKeyView{
 			ID:         rec.ID,
 			Name:       rec.Name,
 			Prefix:     rec.Prefix,
+			Secret:     secret,
 			Enabled:    rec.Enabled,
 			CreatedAt:  rec.CreatedAt,
 			LastUsedAt: rec.LastUsedAt,

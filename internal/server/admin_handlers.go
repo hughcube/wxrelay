@@ -69,7 +69,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		"api_origin":     apiOrigin,
 		"push_prefix":    pushPrefix,
 		"push_endpoint":  pushEndpoint,
-		"chat_key_meta":  map[string]any{"prefix": chatPrefix, "rotated_at": chatRotatedAt},
+		"chat_key_meta":  map[string]any{"prefix": chatPrefix, "secret": s.hub.Store().ChatKeySecret(), "rotated_at": chatRotatedAt},
 		"push_keys":      s.hub.Store().ListPushKeys(),
 		"mtls_dn":        strings.TrimSpace(r.Header.Get("X-SSL-Client-DN")),
 		"mtls_verified":  strings.TrimSpace(r.Header.Get("X-SSL-Client-Verify")) == "SUCCESS",
