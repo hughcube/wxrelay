@@ -5,104 +5,104 @@
 [![Go Version](https://img.shields.io/badge/Go-1.24+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-English | [简体中文](./README_zh.md)
+[English](./README_en.md) | 简体中文
 
-**WxRelay** is a lightweight, single-binary, zero-loss transparent proxy and multi-agent push gateway for **WeChat ClawBot** (Tencent's official iLink Bot API `ilinkai.weixin.qq.com`).
+**WxRelay** 是一个轻量级、单二进制、零损耗的 **微信 ClawBot（腾讯官方 iLink Bot 协议 `ilinkai.weixin.qq.com`）透明代理与多 Agent 并发推送网关**。
 
-It solves the exclusive long-polling lock (`getupdates`) of personal WeChat ClawBot accounts: one primary chat harness (e.g., OpenClaw) connects transparently with zero protocol loss, while any number of background AI agents, CLI tools, or scripts can concurrently push clean text messages and files (PDF, DOCX, ZIP, images, etc.) to your personal WeChat.
-
----
-
-## Key Features
-
-- **100% Lossless Transparent iLink Proxy (`/ilink/bot/*`)**:
-  - Forwards raw JSON payloads byte-for-byte without struct round-tripping—never drops new Tencent fields (`file_item.media`, etc.) and survives upstream protocol upgrades.
-  - Zero slash-command hijacking, zero forced prefixes on outbound messages (clean messages ready to forward to WeChat contacts).
-  - Swallows downstream `notifystop` calls so restarting a chat harness never kills the proxy's upstream liveness.
-  - Epoch-based single-active-poller takeover (`409 Conflict` to superseded pollers + anti-ping-pong conflict detection).
-- **Collision-Free Fixed Push Endpoints (`/p_9f3c7a1e8b4d2f60/*`)**:
-  - Uses a built-in random path prefix (`/p_9f3c7a1e8b4d2f60/*`) to avoid collisions with Tencent `/ilink/*` routes without requiring any extra path configuration.
-  - Supports both **server-side multipart upload** (`/file`) and **client-direct Tencent CDN upload** (`/media/presign` + `/media/send`, consuming **zero file bandwidth** on your relay server).
-  - Shared serialized outbound queue with priority for chat responses and throttling for concurrent background pushes.
-- **Strict Credential Isolation**:
-  - Native WeChat `bot_token` is encrypted at rest with **AES-256-GCM** and never leaves the server.
-  - Separate `CHAT_KEY` (for `/ilink/bot/*`) and multiple revocable `PUSH_KEY`s (for `/<RANDOM_PUSH_PREFIX>/*`), stored only as **SHA-256 hashes**.
-- **Single-Port Host Isolation & mTLS Admin UI**:
-  - Single container, single port (`:8080`), strict `API_HOST` vs `ADMIN_HOST` routing with depth-in-defense `X-SSL-Client-Verify == SUCCESS` verification to prevent Host header / Domain Fronting bypass.
-  - Embedded single-page Web Console (zero external CDN dependencies) for browser QR login/renewal, key management, and live test messaging.
-- **Privacy-First & Ultra-Lightweight**:
-  - Zero chat content or file persistence on disk (stores only encrypted credentials and tiny metadata `< 10 KB`).
-  - Static Go binary (~7 MB), `FROM scratch` Docker image (< 10 MB), ~20–40 MB RAM, < 1% CPU.
-- **Resilient Keepalive & Smart Alerts**:
-  - Implements iLink `v2.1.10` liveness (`notifystart`/`notifystop`, 5-minute `getconfig` heartbeat, persistent `get_updates_buf` and `context_token`).
-  - Optional in-memory pending replay queue on `ret=-2` (auto-replays as soon as you send any character to ClawBot on WeChat).
-  - Optional DingTalk signed webhook alerts strictly for actionable events (`ret=-14` session expiry, `ret=-2` sleep replay, dual-poller conflict).
-- **Zero-Dependency Agent Skill (`wxpush`)**:
-  - Ready-to-use Node.js (`>= 18`) CLI & `SKILL.md` in [`./skill`](./skill) reading `~/.config/wxrelay/config.json`, supporting direct AES-128-ECB CDN file uploads with zero `npm install`.
+它专门解决个人微信 ClawBot 单账号长轮询独占锁（`getupdates`）的限制：**1 个主聊天 Harness（如 OpenClaw）以 100% 协议无损方式透明接入，同时任意数量的本地/云端 AI Agent、CLI 工具或定时脚本可以并发向你的个人微信推送干净文案与文件（PDF、DOCX、ZIP、图片等）**，方便手机端收到后直接转发给他人。
 
 ---
 
-## Architecture
+## 核心特性
+
+- **100% 无损透明 iLink 代理（`/ilink/bot/*`）**：
+  - 原始 JSON 字节级原样透传，不做结构体反序列化重写——绝不丢弃腾讯新增字段（如 `file_item.media` 等），天然抗上游协议升级。
+  - **零斜杠指令截胡、零强制前缀污染**，发出的消息与文件保持干净原文，方便直接转发。
+  - 自动吞掉下游主聊天的 `notifystop`，防止重启聊天 Harness 误杀整个代理的保活接收态。
+  - 基于代际号（Epoch）的单活平滑接管机制：网络闪断/切换零等待，双开误操作时向旧连接返回 `409 Conflict` 并检测防乒乓告警。
+- **零冲突固定随机推送路径（`/p_9f3c7a1e8b4d2f60/*`）**：
+  - 内置固定随机路径前缀（`/p_9f3c7a1e8b4d2f60/*`），无需额外配置前缀，天然避免与腾讯 `/ilink/*` 路由冲突。
+  - 同时支持**服务端一键代传（`/file`）**与**客户端直传腾讯 CDN（`/media/presign` + `/media/send`，中转服务器 0 文件带宽占用）**。
+  - 共享下行串行队列：主聊天回复高优先级插队，多 Agent 并发推送温和节流防限流。
+- **严格三钥隔离**：
+  - 腾讯原生 `bot_token` 使用 **AES-256-GCM** 静态加密落盘，永远不出服务器、永不打日志。
+  - 下游严格拆分 `CHAT_KEY`（仅限 `/ilink/bot/*`）与多把独立可吊销的 `PUSH_KEY`（仅限 `/<PREFIX>/*`），数据库仅保存 **SHA-256 哈希**。
+- **单容器单端口 + mTLS 三层防穿透**：
+  - 单容器监听单端口（`:8080`），严格按 `API_HOST` / `ADMIN_HOST` 白名单分流，并在管理面强制二次校验 `X-SSL-Client-Verify == SUCCESS`，杜绝伪造 `Host` / Domain Fronting 穿透。
+  - 内嵌单文件极简 Web 控制台（零外链 CDN），支持浏览器离线生成二维码扫码登录/续期、Key 管理与在线联调测试。
+- **零正文落盘 & 极致轻量**：
+  - 聊天正文与文件实体绝不落盘，仅持久化极小凭证与游标元数据（`< 10 KB`）。
+  - Go 静态编译二进制仅 ~7 MB，`FROM scratch` 镜像 < 10 MB，常驻内存 ~20–40 MB，CPU < 1%。
+- **新版协议保活与静默补发**：
+  - 完整对齐官方 `v2.1.10` 保活机制（`notifystart`/`notifystop`、5 分钟 `getconfig` 心跳、游标与 `context_token` 持久化，且任意入站消息类型均刷新 `context_token`）。
+  - 遇 `ret=-2` 时可选启用**纯内存暂存补发队列**，下次在微信给 ClawBot 随便回一个字即毫秒自动补发。
+  - 支持可选的钉钉加签机器人告警，仅在真正需要人工介入时（`-14` 登录过期、`-2` 通道休眠暂存、主聊天双开冲突）精准提醒。
+- **零依赖配套 Agent Skill（`wxpush`）**：
+  - 内置 [`./skill`](./skill)（Node.js `>= 18` 零 `npm install` 依赖），读取 `~/.config/wxrelay/config.json`，默认本地 AES-128-ECB 加密直传腾讯 CDN。
+
+---
+
+## 架构概览
 
 ```text
-                       ┌── Public API vhost (api.wxrelay.example.com)
-                       │   · Lock Host header to api.wxrelay.example.com
-                       │   · Strip X-SSL-Client-* headers
-Reverse Proxy (Nginx) ─┼──────────────────────────────────────────────┐
+                       ┌── 公开 API 站 (api.wxrelay.example.com)
+                       │   · 锁死 Host 头为 api.wxrelay.example.com
+                       │   · 清洗 X-SSL-Client-* 头部防伪造
+反向代理 (Nginx) ──────┼──────────────────────────────────────────────┐
                        │                                              ▼
-                       └── mTLS Admin vhost (gui.wxrelay.example.com) WxRelay (:8080)
-                           · Verify client cert (CA + CRL)            ├── API_HOST   -> /ilink/bot/* (CHAT_KEY)
-                           · Lock Host header to gui.wxrelay...       │              -> /<PREFIX>/*  (PUSH_KEY)
-                           · Inject X-SSL-Client-Verify=SUCCESS       │              -> /devops/healthcheck
-                                                                      └── ADMIN_HOST -> Embedded Web UI (mTLS verified)
+                       └── mTLS 管理站 (gui.wxrelay.example.com)      WxRelay (:8080)
+                           · 校验客户端证书 (CA + CRL)                ├── API_HOST   -> /ilink/bot/* (CHAT_KEY)
+                           · 锁死 Host 头为 gui.wxrelay...            │              -> /<PREFIX>/*  (PUSH_KEY)
+                           · 注入 X-SSL-Client-Verify=SUCCESS         │              -> /devops/healthcheck
+                                                                      └── ADMIN_HOST -> 内嵌极简管理页 (强验 mTLS)
                                                                               │
-                                                                 Unique UpstreamPoller (native bot_token)
+                                                                 唯一上游长轮询 (原生 bot_token)
                                                                               ▼
                                                                  ilinkai.weixin.qq.com
 ```
 
 ---
 
-## Quick Start
+## 快速开始
 
-### 1. Docker Compose (Recommended)
+### 1. Docker Compose 部署（推荐）
 
-See [`examples/docker-compose.yml`](./examples/docker-compose.yml) and [`.env.example`](./.env.example):
+参考 [`examples/docker-compose.yml`](./examples/docker-compose.yml) 与 [`.env.example`](./.env.example)：
 
 ```bash
 mkdir -p wxrelay/data
 cp .env.example wxrelay/.env
-# Edit wxrelay/.env (set API_HOST, ADMIN_HOST, MASTER_KEY, etc.)
+# 编辑 wxrelay/.env，设置 API_HOST、ADMIN_HOST、MASTER_KEY 等变量
 docker compose -f examples/docker-compose.yml up -d
 ```
 
-For production Nginx reverse proxy with single-port mTLS anti-bypass configuration, see:
-- [`examples/nginx-api.conf`](./examples/nginx-api.conf)
-- [`examples/nginx-admin-mtls.conf`](./examples/nginx-admin-mtls.conf)
+生产环境 Nginx 双站点防穿透参考配置：
+- 公开 API 站：[`examples/nginx-api.conf`](./examples/nginx-api.conf)
+- mTLS 管理站：[`examples/nginx-admin-mtls.conf`](./examples/nginx-admin-mtls.conf)
 
-### 2. Local Development (Without mTLS Reverse Proxy)
+### 2. 本地调试（无 Nginx mTLS 反代时）
 
 ```bash
 ADMIN_REQUIRE_MTLS=false ADMIN_DEV_TOKEN=dev-secret DATA_DIR=./data go run ./cmd/wxrelay
 ```
 
-Then open `http://127.0.0.1:8080/admin?token=dev-secret` (or pass `Authorization: Bearer dev-secret`) to scan the WeChat ClawBot QR code and create keys.
+浏览器访问 `http://127.0.0.1:8080/admin?token=dev-secret` 即可扫码绑定微信 ClawBot 并创建 Key。
 
-### 3. CLI Subcommands
+### 3. 内置 CLI 子命令
 
 ```bash
-wxrelay login                 # Terminal QR login
-wxrelay key-create <name>     # Create a push key from CLI
-wxrelay chat-key-rotate       # Rotate CHAT_KEY from CLI
+wxrelay login                 # 终端打印二维码扫码登录
+wxrelay key-create <备注名>    # 命令行创建 Push Key
+wxrelay chat-key-rotate       # 命令行轮换 CHAT_KEY
 ```
 
 ---
 
-## API Reference
+## 接口说明
 
-### Main Chat Channel (`/ilink/bot/*`)
+### 主聊天通道（`/ilink/bot/*`）
 
-Authenticate with `Authorization: Bearer <CHAT_KEY>`. Point your OpenClaw `openclaw-weixin` plugin (or compatible iLink harness) directly to your API origin:
+携带 `Authorization: Bearer <CHAT_KEY>`。OpenClaw 等标准 iLink 客户端直接配置 `baseUrl` 即可无感接入：
 
 ```json
 {
@@ -115,23 +115,23 @@ Authenticate with `Authorization: Bearer <CHAT_KEY>`. Point your OpenClaw `openc
 }
 ```
 
-### Multi-Agent Push Channel (`/p_9f3c7a1e8b4d2f60/*`)
+### 多 Agent 推送通道（`/p_9f3c7a1e8b4d2f60/*`）
 
-Authenticate with `Authorization: Bearer <PUSH_KEY>`.
+携带 `Authorization: Bearer <PUSH_KEY>`：
 
-| Method & Path | Description |
+| 方法与路径 | 说明 |
 | :--- | :--- |
-| `GET /p_9f3c7a1e8b4d2f60/status` | Returns login state, `context_token` age, chat harness online state, and pending replay count |
-| `POST /p_9f3c7a1e8b4d2f60/text` | Push clean plain text: `{"text": "Hello", "to_user_id": "(optional)"}` |
-| `POST /p_9f3c7a1e8b4d2f60/file` | Server-assisted `multipart/form-data` upload (`file`, optional `filename`, `as_type=auto\|image\|file`, `caption`) |
-| `POST /p_9f3c7a1e8b4d2f60/media/presign` | Get Tencent CDN presigned upload URL for direct client-side encrypted upload (zero relay bandwidth) |
-| `POST /p_9f3c7a1e8b4d2f60/media/send` | Deliver pre-uploaded `CDNMedia` items (`file_item` / `image_item`) with cached `context_token` |
+| `GET /p_9f3c7a1e8b4d2f60/status` | 查询登录状态、`context_token` 距上次刷新秒数、主聊天在线态、待补发数 |
+| `POST /p_9f3c7a1e8b4d2f60/text` | 推送干净纯文本：`{"text": "内容", "to_user_id": "可选"}` |
+| `POST /p_9f3c7a1e8b4d2f60/file` | 服务端代传 `multipart/form-data`（字段 `file`，可选 `filename`、`as_type=auto\|image\|file`、`caption`） |
+| `POST /p_9f3c7a1e8b4d2f60/media/presign` | 申请腾讯 CDN 预签名上传地址，供客户端加密直传（服务器 0 文件带宽） |
+| `POST /p_9f3c7a1e8b4d2f60/media/send` | 发送客户端已直传 CDN 的 `file_item` / `image_item` |
 
 ---
 
-## Agent Skill & `wxpush` CLI
+## 配套 Skill 与 `wxpush` CLI
 
-Configure `~/.config/wxrelay/config.json`:
+在 `~/.config/wxrelay/config.json` 写入管理页生成的配置：
 
 ```json
 {
@@ -141,59 +141,34 @@ Configure `~/.config/wxrelay/config.json`:
 }
 ```
 
-Run directly with Node.js (`>= 18`, zero dependencies):
+直接使用 Node.js（`>= 18`，零第三方依赖）发送：
 
 ```bash
 node skill/scripts/wxpush.mjs status
-node skill/scripts/wxpush.mjs text "Build succeeded and artifacts are ready."
+node skill/scripts/wxpush.mjs text "任务已完成，结果如下..."
 node skill/scripts/wxpush.mjs file ./report.pdf
-node skill/scripts/wxpush.mjs file ./diagram.png --as image --caption "Architecture diagram"
+node skill/scripts/wxpush.mjs file ./diagram.png --as image --caption "架构图"
 ```
 
-See [`skill/SKILL.md`](./skill/SKILL.md) to load `wxpush` directly as an AI Agent Skill.
+将 [`./skill`](./skill) 挂载至任意支持 Skill 的 AI Agent，即可直接通过自然语言让 Agent 推消息或文件到个人微信。
 
 ---
 
-## Understanding Expiration (`ret=-2` & `ret=-14`)
+## 过期机制说明（`ret=-2` 与 `ret=-14`）
 
-WeChat's iLink protocol has two distinct expiration states:
-
-1. **`context_token` sleep / rate-limit (`ret=-2`)**:
-   - WxRelay sends `notifystart`, runs 5-minute `getconfig` keepalives, persists `context_token` across restarts, and refreshes it on **any** inbound message type.
-   - If WeChat still returns `ret=-2` after prolonged inactivity, WxRelay optionally holds the item in an **in-memory pending replay queue** (never written to disk) and notifies via DingTalk (if enabled). Sending any character (e.g. `1`) to ClawBot on WeChat immediately replays the queued message/file automatically.
-2. **Bot login session expired (`ret=-14`)**:
-   - Upstream polling pauses safely to avoid wind-control penalties and triggers a deduplicated DingTalk alert (if enabled).
-   - Re-scan the QR code in the mTLS Admin Console to hot-reload the upstream session with **zero container restarts and zero key changes**.
+1. **`context_token` 休眠或限流（`ret=-2`）**：
+   - WxRelay 内置 `notifystart`、5 分钟 `getconfig` 心跳与全类型入站消息刷新 `context_token`。
+   - 若长时间未互动触发 `ret=-2`，开启内存暂存补发后，未发出的消息/已传 CDN 文件引用会暂存内存并触发钉钉通知；在微信给 ClawBot 随便回复任意 1 个字，服务将自动补发，无需重跑任务。
+2. **微信登录态过期（`ret=-14`）**：
+   - 上游轮询立即熔断止损并触发钉钉告警；打开 mTLS 管理页重新扫码即可热恢复，**无需重启容器，下游所有 Key 保持不变**。
 
 ---
 
-## Configuration (Environment Variables)
+## 安全与贡献
 
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `LISTEN_ADDR` | `:8080` | HTTP listen address |
-| `API_HOST` | *(empty)* | Allowed `Host` for `/ilink/bot/*` and `/<PREFIX>/*` |
-| `ADMIN_HOST` | *(empty)* | Allowed `Host` for the Admin Console |
-| `DATA_DIR` | `./data` | Directory for encrypted `state.json` |
-| `MASTER_KEY` | *(auto)* | AES-256-GCM master key for `bot_token` encryption |
-| `ADMIN_REQUIRE_MTLS` | `true` | Require `X-SSL-Client-Verify: SUCCESS` on Admin routes |
-| `ADMIN_DEV_TOKEN` | *(empty)* | Fallback bearer token when `ADMIN_REQUIRE_MTLS=false` |
-| `SEND_MIN_INTERVAL_MS` | `300` | Minimum interval between outbound WeChat sends |
-| `MAX_UPLOAD_MB` | `50` | Max file size for server-side `/file` uploads |
-| `PENDING_REPLAY_ENABLED` | `true` | Enable in-memory replay queue on `ret=-2` |
-| `PENDING_REPLAY_TTL_MINUTES` | `120` | TTL for in-memory queued replay items |
-| `PENDING_REPLAY_MAX_ITEMS` | `20` | Max items kept in memory for replay |
-| `DING_TALK_ROBOT_ENABLED` | `true` | Enable DingTalk alerts (requires `DING_TALK_ROBOT_URL`) |
-| `DING_TALK_ROBOT_URL` | *(empty)* | Full DingTalk robot webhook URL |
-| `DING_TALK_ROBOT_SECRET` | *(empty)* | DingTalk robot signing secret (`SEC...`) |
+- 安全建议与漏洞披露请见 [SECURITY.md](./SECURITY.md)。
+- 欢迎提交 Issue 与 PR，请阅读 [CONTRIBUTING.md](./CONTRIBUTING.md)。
 
----
-
-## Security & Contributing
-
-- Please review [SECURITY.md](./SECURITY.md) for deployment hardening and vulnerability reporting.
-- Contributions are welcome! See [CONTRIBUTING.md](./CONTRIBUTING.md).
-
-## License
+## 开源协议
 
 [MIT](./LICENSE)
