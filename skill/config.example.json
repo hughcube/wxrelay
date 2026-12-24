@@ -1,0 +1,5 @@
+{
+  "push_url": "https://api.wxrelay.example.com/p_replace_with_your_random_prefix",
+  "push_key": "push_replace_with_your_push_key",
+  "direct_cdn": true
+}

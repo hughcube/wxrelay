@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WxRelay 控制台</title>
+<style>
+  :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc; --muted: #94a3b8; --primary: #3b82f6; --ok: #10b981; --warn: #f59e0b; --danger: #ef4444; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 24px 16px 64px; }
+  header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px; flex-wrap: wrap; gap: 12px; }
+  h1 { margin: 0; font-size: 22px; display: flex; align-items: center; gap: 10px; }
+  .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+  .badge.ok { background: rgba(16,185,129,.18); color: #34d399; }
+  .badge.warn { background: rgba(245,158,11,.18); color: #fbbf24; }
+  .badge.danger { background: rgba(239,68,68,.18); color: #f87171; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .stat { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .stat .k { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+  .stat .v { font-size: 18px; font-weight: 600; word-break: break-all; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 18px; }
+  .card h2 { margin: 0 0 12px; font-size: 16px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  input[type=text] { background: #0b1220; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; font-size: 14px; flex: 1; min-width: 180px; }
+  button { background: var(--primary); color: #fff; border: none; border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 500; cursor: pointer; }
+  button:hover { opacity: .9; }
+  button.sec { background: #334155; }
+  button.danger { background: var(--danger); }
+  button.sm { padding: 4px 10px; font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; }
+  code, pre { background: #0b1220; border: 1px solid var(--border); border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  code { padding: 2px 6px; }
+  pre { padding: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; margin: 10px 0 0; }
+  .secret-box { background: rgba(16,185,129,.12); border: 1px solid rgba(16,185,129,.4); border-radius: 10px; padding: 12px; margin-top: 12px; }
+  .qr-box { text-align: center; padding: 14px; background: #0b1220; border-radius: 10px; margin-top: 12px; }
+  .qr-box img { background: #fff; padding: 10px; border-radius: 8px; max-width: 220px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .toast { position: fixed; right: 20px; bottom: 20px; background: #0b1220; border: 1px solid var(--primary); padding: 10px 16px; border-radius: 8px; display: none; z-index: 99; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>WxRelay 控制台 <span id="mtlsBadge" class="badge ok">mTLS</span></h1>
+      <div id="mtlsDN" class="muted"></div>
+    </div>
+    <div class="row">
+      <button class="sec" onclick="loadOverview()">刷新状态</button>
+      <button onclick="startQRLogin()">扫码登录 / 续期</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="stat"><div class="k">微信登录状态</div><div class="v" id="stLogin">-</div></div>
+    <div class="stat"><div class="k">Context Token 活跃度</div><div class="v" id="stCtx">-</div></div>
+    <div class="stat"><div class="k">主聊天 Harness</div><div class="v" id="stChat">-</div></div>
+    <div class="stat"><div class="k">暂存待补发 / 发送队列</div><div class="v" id="stQueue">-</div></div>
+  </div>
+
+  <div id="qrSection" class="card" style="display:none">
+    <h2>微信 ClawBot 扫码绑定 <span id="qrState" class="badge warn">等待扫码</span></h2>
+    <div class="qr-box">
+      <img id="qrImg" alt="QR Code" />
+      <div class="muted" style="margin-top:8px">使用个人微信扫描（我 → 设置 → 插件 → 微信ClawBot）</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>
+      主聊天通道 (/ilink/bot/*)
+      <div class="row">
+        <button class="sec sm" onclick="rotateChatKey()">轮换 CHAT_KEY</button>
+        <button class="danger sm" onclick="logoutWeChat()">解绑微信</button>
+      </div>
+    </h2>
+    <div class="muted">仅允许 1 个主聊天 Harness（OpenClaw / dsh）接入，100% 原始透传无损。当前 Key 前缀：<code id="chatKeyPrefix">-</code></div>
+    <div id="chatKeyOnce" class="secret-box" style="display:none"></div>
+  </div>
+
+  <div class="card">
+    <h2>
+      自定义随机推送通道 (Push Keys)
+      <div class="row">
+        <button class="sec sm" onclick="toggleReplay()" id="btnReplay">内存暂存补发：-</button>
+        <button class="sec sm" onclick="rotatePrefix()">更换随机路径</button>
+      </div>
+    </h2>
+    <div class="muted" style="margin-bottom:10px">Push Base URL：<code id="pushEndpoint">-</code></div>
+    <div class="row">
+      <input type="text" id="newKeyName" placeholder="输入 Agent / 脚本备注名，如 claude-win / cron-job" />
+      <button onclick="createPushKey()">创建 Push Key</button>
+    </div>
+    <div id="pushKeyOnce" class="secret-box" style="display:none"></div>
+    <table>
+      <thead><tr><th>备注名</th><th>前缀</th><th>调用次数</th><th>最近使用</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody id="pushKeyRows"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>在线联调测试</h2>
+    <div class="row">
+      <input type="text" id="testMsg" placeholder="输入测试消息内容（留空发默认联调文案）" />
+      <button onclick="sendTestText()">测试发微信</button>
+      <button class="sec" onclick="sendTestDingTalk()">测试发钉钉</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let overviewData = null;
+let qrTimer = null;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  setTimeout(() => el.style.display = 'none', 3200);
+}
+
+function fmtTime(ts) {
+  if (!ts) return '-';
+  return new Date(ts * 1000).toLocaleString();
+}
+
+function fmtAge(sec) {
+  if (!sec || sec < 0) return '-';
+  if (sec < 60) return sec + ' 秒前';
+  if (sec < 3600) return Math.floor(sec / 60) + ' 分钟前';
+  return (sec / 3600).toFixed(1) + ' 小时前';
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) }, ...opts });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || data.message || ('HTTP ' + res.status));
+  return data;
+}
+
+async function loadOverview() {
+  try {
+    const d = await api('/api/overview');
+    overviewData = d;
+    const st = d.status;
+
+    document.getElementById('mtlsBadge').textContent = d.mtls_verified ? 'mTLS 已验证' : 'Dev 模式';
+    document.getElementById('mtlsBadge').className = 'badge ' + (d.mtls_verified ? 'ok' : 'warn');
+    document.getElementById('mtlsDN').textContent = d.mtls_dn || '';
+
+    const loginEl = document.getElementById('stLogin');
+    if (!st.logged_in) { loginEl.innerHTML = '<span class="badge danger">未登录</span>'; }
+    else if (st.session_expired) { loginEl.innerHTML = '<span class="badge danger">已过期 (-14)</span>'; }
+    else { loginEl.innerHTML = '<span class="badge ok">在线</span>'; }
+
+    const ctxEl = document.getElementById('stCtx');
+    ctxEl.innerHTML = st.has_context_token
+      ? '<span class="badge ok">' + fmtAge(st.context_token_age_sec) + '</span>'
+      : '<span class="badge warn">暂无（需微信发1条消息）</span>';
+
+    const chatEl = document.getElementById('stChat');
+    if (st.poller_conflict) {
+      chatEl.innerHTML = '<span class="badge danger">双开冲突</span>';
+    } else if (st.chat_harness_online) {
+      chatEl.innerHTML = '<span class="badge ok">在线</span>';
+    } else {
+      chatEl.innerHTML = '<span class="badge warn">离线（代理保活中）</span>';
+    }
+
+    document.getElementById('stQueue').textContent = st.pending_replay_count + ' 暂存 / ' + st.send_queue_depth + ' 排队';
+    document.getElementById('chatKeyPrefix').textContent = d.chat_key_meta.prefix || '-';
+    document.getElementById('pushEndpoint').textContent = d.push_endpoint;
+    document.getElementById('btnReplay').textContent = '内存暂存补发：' + (st.pending_replay_enabled ? '开启' : '关闭');
+
+    const tbody = document.getElementById('pushKeyRows');
+    tbody.innerHTML = '';
+    for (const k of (d.push_keys || [])) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${escapeHtml(k.name)}</td>
+        <td><code>${escapeHtml(k.prefix)}</code></td>
+        <td>${k.use_count}</td>
+        <td>${fmtTime(k.last_used_at)}</td>
+        <td><span class="badge ${k.enabled ? 'ok' : 'danger'}">${k.enabled ? '启用' : '停用'}</span></td>
+        <td class="row">
+          <button class="sec sm" onclick="togglePushKey('${k.id}', ${!k.enabled})">${k.enabled ? '停用' : '启用'}</button>
+          <button class="danger sm" onclick="deletePushKey('${k.id}', '${escapeHtml(k.name)}')">吊销</button>
+        </td>`;
+      tbody.appendChild(tr);
+    }
+    if (!d.push_keys || !d.push_keys.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="muted">暂无 Push Key，请在上方创建一个。</td></tr>';
+    }
+  } catch (e) {
+    toast('加载失败：' + e.message);
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function startQRLogin() {
+  try {
+    const d = await api('/api/login/start', { method: 'POST' });
+    document.getElementById('qrSection').style.display = 'block';
+    document.getElementById('qrImg').src = d.session.qrcode_png_data_url;
+    document.getElementById('qrState').textContent = '等待扫码';
+    document.getElementById('qrState').className = 'badge warn';
+    if (qrTimer) clearInterval(qrTimer);
+    qrTimer = setInterval(async () => {
+      try {
+        const s = await api('/api/login/status');
+        if (!s.session) return;
+        const st = s.session.status;
+        if (st === 'scaned') {
+          document.getElementById('qrState').textContent = '已扫码，请在手机确认';
+        } else if (st === 'confirmed') {
+          clearInterval(qrTimer);
+          document.getElementById('qrState').textContent = '登录成功';
+          document.getElementById('qrState').className = 'badge ok';
+          toast('微信登录成功，上游保活已热启动');
+          setTimeout(() => { document.getElementById('qrSection').style.display = 'none'; loadOverview(); }, 1500);
+        } else if (st === 'expired' || st === 'error') {
+          clearInterval(qrTimer);
+          document.getElementById('qrState').textContent = st === 'expired' ? '二维码已过期' : ('失败: ' + s.session.error);
+          document.getElementById('qrState').className = 'badge danger';
+        }
+      } catch {}
+    }, 1500);
+  } catch (e) {
+    toast('拉取二维码失败：' + e.message);
+  }
+}
+
+async function rotateChatKey() {
+  if (!confirm('确认轮换 CHAT_KEY？旧 CHAT_KEY 将立刻失效。')) return;
+  try {
+    const d = await api('/api/chat-key/rotate', { method: 'POST' });
+    const box = document.getElementById('chatKeyOnce');
+    const origin = (overviewData && overviewData.api_origin) || 'https://api.wxrelay.example.com';
+    box.style.display = 'block';
+    box.innerHTML = `<strong>新 CHAT_KEY（仅显示一次，请立即保存）：</strong><pre>${escapeHtml(d.chat_key)}</pre>
+      <div class="muted" style="margin-top:6px">OpenClaw 配置参考：</div>
+      <pre>${escapeHtml(JSON.stringify({ channels: { "openclaw-weixin": { baseUrl: origin, botToken: d.chat_key } } }, null, 2))}</pre>`;
+    loadOverview();
+  } catch (e) { toast(e.message); }
+}
+
+async function createPushKey() {
+  const name = document.getElementById('newKeyName').value.trim();
+  if (!name) return toast('请先输入备注名');
+  try {
+    const d = await api('/api/push-keys', { method: 'POST', body: JSON.stringify({ name }) });
+    document.getElementById('newKeyName').value = '';
+    const ep = (overviewData && overviewData.push_endpoint) || '';
+    const cfgJson = JSON.stringify({ push_url: ep, push_key: d.secret, direct_cdn: true }, null, 2);
+    const box = document.getElementById('pushKeyOnce');
+    box.style.display = 'block';
+    box.innerHTML = `<strong>已创建 [${escapeHtml(d.key.name)}]（明文 Key 仅展示这一次）：</strong>
+      <pre>${escapeHtml(d.secret)}</pre>
+      <div class="muted" style="margin-top:6px">写入 <code>~/.config/wxrelay/config.json</code>：</div>
+      <pre>${escapeHtml(cfgJson)}</pre>`;
+    loadOverview();
+  } catch (e) { toast(e.message); }
+}
+
+async function togglePushKey(id, enabled) {
+  try {
+    await api('/api/push-keys/' + id, { method: 'PATCH', body: JSON.stringify({ enabled }) });
+    loadOverview();
+  } catch (e) { toast(e.message); }
+}
+
+async function deletePushKey(id, name) {
+  if (!confirm('确认永久吊销 Push Key [' + name + ']？')) return;
+  try {
+    await api('/api/push-keys/' + id, { method: 'DELETE' });
+    loadOverview();
+  } catch (e) { toast(e.message); }
+}
+
+async function rotatePrefix() {
+  if (!confirm('确认更换自定义随机推送路径？所有客户端配置需同步更新。')) return;
+  try {
+    await api('/api/push-prefix/rotate', { method: 'POST' });
+    toast('随机路径已更换');
+    loadOverview();
+  } catch (e) { toast(e.message); }
+}
+
+async function toggleReplay() {
+  if (!overviewData) return;
+  const next = !overviewData.status.pending_replay_enabled;
+  try {
+    await api('/api/settings/pending-replay', { method: 'POST', body: JSON.stringify({ enabled: next }) });
+    loadOverview();
+  } catch (e) { toast(e.message); }
+}
+
+async function logoutWeChat() {
+  if (!confirm('确认解绑并清除当前微信登录态？')) return;
+  try {
+    await api('/api/logout', { method: 'POST' });
+    toast('已解绑');
+    loadOverview();
+  } catch (e) { toast(e.message); }
+}
+
+async function sendTestText() {
+  const text = document.getElementById('testMsg').value.trim();
+  try {
+    const d = await api('/api/test/text', { method: 'POST', body: JSON.stringify({ text }) });
+    toast(d.ok ? '微信测试消息已发送' : ('未送达：' + (d.message || d.code)));
+    loadOverview();
+  } catch (e) { toast('发送失败：' + e.message); }
+}
+
+async function sendTestDingTalk() {
+  try {
+    await api('/api/test/dingtalk', { method: 'POST' });
+    toast('钉钉测试通知已发送');
+  } catch (e) { toast('钉钉发送失败：' + e.message); }
+}
+
+loadOverview();
+</script>
+</body>
+</html>

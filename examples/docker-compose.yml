@@ -1,0 +1,28 @@
+services:
+  wxrelay:
+    image: ghcr.io/hughcube/wxrelay:latest
+    container_name: wxrelay
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    init: true
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Shanghai
+      LISTEN_ADDR: ":8080"
+      DATA_DIR: /data
+    volumes:
+      - ./data:/data
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    mem_limit: 128m
+    pids_limit: 64

@@ -1,0 +1,358 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hughcube/wxrelay/internal/config"
+	"github.com/hughcube/wxrelay/internal/ilink"
+	"github.com/hughcube/wxrelay/internal/notify"
+	"github.com/hughcube/wxrelay/internal/relay"
+	"github.com/hughcube/wxrelay/internal/store"
+)
+
+func setupTestEnv(t *testing.T, upstreamHandler http.HandlerFunc) (*Server, *relay.Hub, string, string, string, func()) {
+	t.Helper()
+
+	upstream := httptest.NewServer(upstreamHandler)
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("x-encrypted-param", "enc_param_from_mock_cdn")
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	cfg := config.Config{
+		APIHost:               "api.wxrelay.test",
+		AdminHost:             "gui.wxrelay.test",
+		DataDir:               t.TempDir(),
+		MasterKey:             "unit-test-master-key",
+		AdminRequireMTLS:      true,
+		ILinkBaseURL:          upstream.URL,
+		SendMinInterval:       0,
+		MaxUploadBytes:        10 << 20,
+		PendingReplayEnabled:  true,
+		PendingReplayTTL:      time.Hour,
+		PendingReplayMaxItems: 10,
+	}
+
+	st, err := store.Open(cfg.DataDir, cfg.MasterKey, "")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	chatKey, _, err := st.EnsureChatKey()
+	if err != nil {
+		t.Fatalf("ensure chat key: %v", err)
+	}
+	_, pushKey, err := st.CreatePushKey("test-agent")
+	if err != nil {
+		t.Fatalf("create push key: %v", err)
+	}
+	if err := st.SaveCredentials(store.Credentials{
+		BotToken: "native_secret_bot_token",
+		BaseURL:  upstream.URL,
+		BotID:    "bot_test",
+		UserID:   "owner@im.wechat",
+	}); err != nil {
+		t.Fatalf("save creds: %v", err)
+	}
+
+	cli := ilink.NewClientWithHTTP(upstream.Client(), cdn.URL)
+	dt := notify.NewDingTalk(false, "", "")
+	hub := relay.NewHub(cfg, st, cli, dt)
+	hub.Start()
+	srv := New(cfg, hub)
+
+	cleanup := func() {
+		hub.Stop(2 * time.Second)
+		upstream.Close()
+		cdn.Close()
+	}
+	return srv, hub, chatKey, pushKey, st.PushPathPrefix(), cleanup
+}
+
+func TestSinglePortHostAndMTLSZeroBypass(t *testing.T) {
+	srv, _, chatKey, pushKey, pushPrefix, cleanup := setupTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "getupdates") {
+			time.Sleep(100 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"ret":0,"msgs":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ret":0}`))
+	})
+	defer cleanup()
+
+	// 1. Public API host must NEVER reach admin routes -> 404
+	req := httptest.NewRequest(http.MethodGet, "http://api.wxrelay.test/api/overview", nil)
+	req.Host = "api.wxrelay.test"
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("public API host reached admin path: status=%d", rec.Code)
+	}
+
+	// 2. Domain fronting / forged Host=ADMIN_HOST without mTLS SUCCESS header -> 403
+	req2 := httptest.NewRequest(http.MethodGet, "http://gui.wxrelay.test/api/overview", nil)
+	req2.Host = "gui.wxrelay.test"
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("admin host without mTLS header should be 403, got %d", rec2.Code)
+	}
+
+	// 3. Valid mTLS SUCCESS header on ADMIN_HOST -> 200
+	req3 := httptest.NewRequest(http.MethodGet, "http://gui.wxrelay.test/api/overview", nil)
+	req3.Host = "gui.wxrelay.test"
+	req3.Header.Set("X-SSL-Client-Verify", "SUCCESS")
+	req3.Header.Set("X-SSL-Client-DN", "CN=alice,OU=sites:*")
+	rec3 := httptest.NewRecorder()
+	srv.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("admin host with valid mTLS should be 200, got %d body=%s", rec3.Code, rec3.Body.String())
+	}
+
+	// 4. Key isolation: PUSH_KEY cannot call /ilink/bot/*, CHAT_KEY cannot call /<pushPrefix>/*
+	req4 := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/ilink/bot/sendmessage", strings.NewReader(`{}`))
+	req4.Host = "api.wxrelay.test"
+	req4.Header.Set("Authorization", "Bearer "+pushKey)
+	rec4 := httptest.NewRecorder()
+	srv.ServeHTTP(rec4, req4)
+	if rec4.Code != http.StatusUnauthorized {
+		t.Fatalf("push_key must be rejected on /ilink/bot/*, got %d", rec4.Code)
+	}
+
+	req5 := httptest.NewRequest(http.MethodGet, "http://api.wxrelay.test/"+pushPrefix+"/status", nil)
+	req5.Host = "api.wxrelay.test"
+	req5.Header.Set("Authorization", "Bearer "+chatKey)
+	rec5 := httptest.NewRecorder()
+	srv.ServeHTTP(rec5, req5)
+	if rec5.Code != http.StatusUnauthorized {
+		t.Fatalf("chat_key must be rejected on push endpoints, got %d", rec5.Code)
+	}
+
+	// 5. Unknown host -> 404
+	req6 := httptest.NewRequest(http.MethodGet, "http://evil.example.com/", nil)
+	req6.Host = "evil.example.com"
+	rec6 := httptest.NewRecorder()
+	srv.ServeHTTP(rec6, req6)
+	if rec6.Code != http.StatusNotFound {
+		t.Fatalf("unknown host should be 404, got %d", rec6.Code)
+	}
+}
+
+func TestLosslessPassthroughAndPushFileAndReplay(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		lastSendRawBody string
+		lastAuthHeader  string
+		sendCallCount   atomic.Int32
+		emitInbound     = make(chan string, 1)
+		failNextSend    atomic.Bool
+		notifyStopHits  atomic.Int32
+	)
+
+	srv, hub, chatKey, pushKey, pushPrefix, cleanup := setupTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ilink/bot/getupdates":
+			select {
+			case ctxTok := <-emitInbound:
+				_, _ = w.Write([]byte(`{"ret":0,"get_updates_buf":"buf2","msgs":[{"from_user_id":"owner@im.wechat","message_type":1,"context_token":"` + ctxTok + `","item_list":[{"type":1,"text_item":{"text":"hi"}}]}]}`))
+			case <-time.After(80 * time.Millisecond):
+				_, _ = w.Write([]byte(`{"ret":0,"msgs":[]}`))
+			}
+		case "/ilink/bot/sendmessage":
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			lastSendRawBody = string(body)
+			lastAuthHeader = r.Header.Get("Authorization")
+			mu.Unlock()
+			sendCallCount.Add(1)
+			if failNextSend.Swap(false) {
+				_, _ = w.Write([]byte(`{"ret":-2,"errmsg":"context_token expired"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"ret":0}`))
+		case "/ilink/bot/getuploadurl":
+			_, _ = w.Write([]byte(`{"ret":0,"upload_param":"mock_up_param"}`))
+		case "/ilink/bot/msg/notifystop":
+			notifyStopHits.Add(1)
+			_, _ = w.Write([]byte(`{"ret":0}`))
+		default:
+			_, _ = w.Write([]byte(`{"ret":0}`))
+		}
+	})
+	defer cleanup()
+
+	// 1. Transparent sendmessage preserves arbitrary future/nested fields untouched & swaps token to native bot_token
+	payloadWithUnknownField := `{"msg":{"to_user_id":"owner@im.wechat","item_list":[{"type":4,"file_item":{"media":{"encrypt_query_param":"ep1","aes_key":"ak1","encrypt_type":1},"file_name":"a.pdf","future_field":"must_survive"}}]}}`
+	req := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/ilink/bot/sendmessage", strings.NewReader(payloadWithUnknownField))
+	req.Host = "api.wxrelay.test"
+	req.Header.Set("Authorization", "Bearer "+chatKey)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("passthrough sendmessage failed: %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	gotBody, gotAuth := lastSendRawBody, lastAuthHeader
+	mu.Unlock()
+	if gotBody != payloadWithUnknownField {
+		t.Fatalf("body modified during passthrough!\ngot:  %s\nwant: %s", gotBody, payloadWithUnknownField)
+	}
+	if gotAuth != "Bearer native_secret_bot_token" {
+		t.Fatalf("upstream auth header was not swapped to native bot_token: %q", gotAuth)
+	}
+
+	// 2. Main chat harness calling notifystop must be swallowed (must not kill proxy upstream liveness)
+	nsReq := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/ilink/bot/msg/notifystop", strings.NewReader(`{}`))
+	nsReq.Host = "api.wxrelay.test"
+	nsReq.Header.Set("Authorization", "Bearer "+chatKey)
+	nsRec := httptest.NewRecorder()
+	srv.ServeHTTP(nsRec, nsReq)
+	if nsRec.Code != http.StatusOK || notifyStopHits.Load() != 0 {
+		t.Fatalf("notifystop should be swallowed, code=%d upstreamHits=%d", nsRec.Code, notifyStopHits.Load())
+	}
+
+	// 3. Seed context_token via inbound message, then push a file via server multipart
+	emitInbound <- "ctx_token_initial"
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, tok, _ := hub.Store().GetContextToken(); tok == "ctx_token_initial" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	var mbuf bytes.Buffer
+	mw := multipart.NewWriter(&mbuf)
+	fw, _ := mw.CreateFormFile("file", "report.pdf")
+	_, _ = fw.Write([]byte("%PDF-1.7 dummy content"))
+	_ = mw.Close()
+
+	fReq := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/"+pushPrefix+"/file", &mbuf)
+	fReq.Host = "api.wxrelay.test"
+	fReq.Header.Set("Authorization", "Bearer "+pushKey)
+	fReq.Header.Set("Content-Type", mw.FormDataContentType())
+	fRec := httptest.NewRecorder()
+	srv.ServeHTTP(fRec, fReq)
+	if fRec.Code != http.StatusOK {
+		t.Fatalf("push file failed: %d %s", fRec.Code, fRec.Body.String())
+	}
+	mu.Lock()
+	fileSendBody := lastSendRawBody
+	mu.Unlock()
+	if !strings.Contains(fileSendBody, `"file_name":"report.pdf"`) || !strings.Contains(fileSendBody, `"encrypt_query_param":"enc_param_from_mock_cdn"`) {
+		t.Fatalf("unexpected file sendmessage body: %s", fileSendBody)
+	}
+
+	// 4. Simulate ret=-2 -> queued in memory -> inbound refresh triggers automatic replay
+	failNextSend.Store(true)
+	tReq := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/"+pushPrefix+"/text", strings.NewReader(`{"text":"replay me"}`))
+	tReq.Host = "api.wxrelay.test"
+	tReq.Header.Set("Authorization", "Bearer "+pushKey)
+	tRec := httptest.NewRecorder()
+	srv.ServeHTTP(tRec, tReq)
+	if tRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on ret=-2, got %d %s", tRec.Code, tRec.Body.String())
+	}
+	var out relay.PushOutcome
+	_ = json.Unmarshal(tRec.Body.Bytes(), &out)
+	if !out.QueuedReplay || out.Code != "CONTEXT_TOKEN_EXPIRED" {
+		t.Fatalf("expected queued_replay=true & CONTEXT_TOKEN_EXPIRED, got %+v", out)
+	}
+
+	beforeReplay := sendCallCount.Load()
+	emitInbound <- "ctx_token_refreshed"
+
+	replayDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(replayDeadline) {
+		if sendCallCount.Load() > beforeReplay {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if sendCallCount.Load() <= beforeReplay {
+		t.Fatal("pending replay did not fire after context_token refresh")
+	}
+	mu.Lock()
+	replayedBody := lastSendRawBody
+	mu.Unlock()
+	if !strings.Contains(replayedBody, `"text":"replay me"`) || !strings.Contains(replayedBody, `"context_token":"ctx_token_refreshed"`) {
+		t.Fatalf("replayed body mismatch: %s", replayedBody)
+	}
+}
+
+func TestSingleActivePollerTakeoverAndPresignDirectCDN(t *testing.T) {
+	srv, hub, chatKey, pushKey, pushPrefix, cleanup := setupTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ilink/bot/getupdates":
+			time.Sleep(100 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"ret":0,"msgs":[]}`))
+		case "/ilink/bot/getuploadurl":
+			_, _ = w.Write([]byte(`{"ret":0,"upload_full_url":"https://cdn.example/upload?encrypted_query_param=ep_direct"}`))
+		case "/ilink/bot/sendmessage":
+			_, _ = w.Write([]byte(`{"ret":0}`))
+		default:
+			_, _ = w.Write([]byte(`{"ret":0}`))
+		}
+	})
+	defer cleanup()
+
+	// 1. First chat poller connects, second immediately takes over -> first receives 409
+	firstDone := make(chan int, 1)
+	go func() {
+		r1 := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/ilink/bot/getupdates", strings.NewReader(`{}`))
+		r1.Host = "api.wxrelay.test"
+		r1.Header.Set("Authorization", "Bearer "+chatKey)
+		w1 := httptest.NewRecorder()
+		srv.ServeHTTP(w1, r1)
+		firstDone <- w1.Code
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	r2 := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/ilink/bot/getupdates", strings.NewReader(`{}`))
+	r2.Host = "api.wxrelay.test"
+	r2.Header.Set("Authorization", "Bearer "+chatKey)
+	go func() {
+		w2 := httptest.NewRecorder()
+		srv.ServeHTTP(w2, r2)
+	}()
+
+	select {
+	case code := <-firstDone:
+		if code != http.StatusConflict {
+			t.Fatalf("expected first superseded poller to get 409, got %d", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first poller to be superseded")
+	}
+
+	// 2. Direct CDN presign + media/send flow (zero file bandwidth on relay)
+	_, _ = hub.Store().UpdateContextToken("owner@im.wechat", "ctx_direct_1")
+	pReq := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/"+pushPrefix+"/media/presign", strings.NewReader(`{"filekey":"fk1","media_type":3,"rawsize":10,"filesize":16,"rawfilemd5":"abc","aeskey":"00112233445566778899aabbccddeeff"}`))
+	pReq.Host = "api.wxrelay.test"
+	pReq.Header.Set("Authorization", "Bearer "+pushKey)
+	pRec := httptest.NewRecorder()
+	srv.ServeHTTP(pRec, pReq)
+	if pRec.Code != http.StatusOK || !strings.Contains(pRec.Body.String(), `"upload_url":"https://cdn.example/upload?encrypted_query_param=ep_direct"`) {
+		t.Fatalf("presign failed: code=%d body=%s", pRec.Code, pRec.Body.String())
+	}
+
+	sReq := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/"+pushPrefix+"/media/send", strings.NewReader(`{"summary":"file.pdf","items":[{"type":4,"file_item":{"file_name":"file.pdf","len":"10","md5":"abc","media":{"encrypt_query_param":"ep_direct","aes_key":"YWJj","encrypt_type":1}}}]}`))
+	sReq.Host = "api.wxrelay.test"
+	sReq.Header.Set("Authorization", "Bearer "+pushKey)
+	sRec := httptest.NewRecorder()
+	srv.ServeHTTP(sRec, sReq)
+	if sRec.Code != http.StatusOK || !strings.Contains(sRec.Body.String(), `"ok":true`) {
+		t.Fatalf("media/send failed: code=%d body=%s", sRec.Code, sRec.Body.String())
+	}
+}
+

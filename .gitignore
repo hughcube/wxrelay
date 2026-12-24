@@ -1,0 +1,8 @@
+.env
+.env.local
+data/
+dist/
+*.exe
+*.out
+.idea/
+.DS_Store
