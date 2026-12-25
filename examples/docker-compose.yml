@@ -20,9 +20,10 @@ services:
       TZ: Asia/Shanghai
       LISTEN_ADDR: ":8080"
       DATA_DIR: /data
+      GOMEMLIMIT: 200MiB
     volumes:
       - ./data:/data
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=16m
-    mem_limit: 128m
+      - /tmp:rw,noexec,nosuid,size=64m
+    mem_limit: 256m
     pids_limit: 64

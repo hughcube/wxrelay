@@ -1,7 +1,6 @@
 package ilink
 
 import (
-	"bytes"
 	"crypto/aes"
 	"crypto/md5"
 	"crypto/rand"
@@ -22,15 +21,16 @@ func EncryptAESECB(plaintext, key []byte) ([]byte, error) {
 	}
 	bs := block.BlockSize()
 	pad := bs - (len(plaintext) % bs)
-	padded := make([]byte, len(plaintext)+pad)
-	copy(padded, plaintext)
-	copy(padded[len(plaintext):], bytes.Repeat([]byte{byte(pad)}, pad))
-
-	out := make([]byte, len(padded))
-	for i := 0; i < len(padded); i += bs {
-		block.Encrypt(out[i:i+bs], padded[i:i+bs])
+	// Single-buffer in-place encryption to avoid 2x memory spike on large files.
+	buf := make([]byte, len(plaintext)+pad)
+	copy(buf, plaintext)
+	for i := len(plaintext); i < len(buf); i++ {
+		buf[i] = byte(pad)
 	}
-	return out, nil
+	for i := 0; i < len(buf); i += bs {
+		block.Encrypt(buf[i:i+bs], buf[i:i+bs])
+	}
+	return buf, nil
 }
 
 func DecryptAESECB(ciphertext, key []byte) ([]byte, error) {

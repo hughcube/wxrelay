@@ -91,6 +91,36 @@ func TestStoreEncryptionAndKeys(t *testing.T) {
 		t.Fatalf("reloaded push_key secret mismatch: %+v", pks)
 	}
 
+	// Per-user context_token isolation & encrypted pending.enc persistence across restart
+	if _, err := st2.UpdateContextToken("user_001@im.wechat", "tok_owner"); err != nil {
+		t.Fatalf("UpdateContextToken owner failed: %v", err)
+	}
+	if _, err := st2.UpdateContextToken("other@im.wechat", "tok_other"); err != nil {
+		t.Fatalf("UpdateContextToken other failed: %v", err)
+	}
+	if u, tok, _ := st2.GetContextToken(); u != "user_001@im.wechat" || tok != "tok_owner" {
+		t.Fatalf("owner context_token polluted: u=%q tok=%q", u, tok)
+	}
+	if u, tok, _ := st2.GetContextTokenForUser("other@im.wechat"); u != "other@im.wechat" || tok != "tok_other" {
+		t.Fatalf("per-user context_token lookup failed: u=%q tok=%q", u, tok)
+	}
+
+	samplePending := []byte(`[{"id":"p1","summary":"secret msg"}]`)
+	if err := st2.SavePendingJSON(samplePending); err != nil {
+		t.Fatalf("SavePendingJSON failed: %v", err)
+	}
+	pendingDisk, err := os.ReadFile(filepath.Join(dir, "pending.enc"))
+	if err != nil {
+		t.Fatalf("read pending.enc failed: %v", err)
+	}
+	if strings.Contains(string(pendingDisk), "secret msg") {
+		t.Fatal("pending.enc must not store plaintext on disk")
+	}
+	loadedPending, err := st2.LoadPendingJSON()
+	if err != nil || string(loadedPending) != string(samplePending) {
+		t.Fatalf("LoadPendingJSON mismatch: got=%q err=%v", string(loadedPending), err)
+	}
+
 	// Wrong master key must fail to decrypt
 	if _, err := Open(dir, "wrong-master-key"); err == nil {
 		t.Fatal("expected error when opening with wrong master key")

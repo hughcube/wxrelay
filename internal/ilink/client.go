@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -15,6 +17,8 @@ import (
 	"strings"
 	"time"
 )
+
+var ErrUpstreamSessionExpired = errors.New("upstream wechat session expired (-14)")
 
 const (
 	DefaultBaseURL   = "https://ilinkai.weixin.qq.com"
@@ -114,6 +118,55 @@ type BaseResponse struct {
 	ErrMsg  string `json:"errmsg"`
 }
 
+func (r *BaseResponse) IsOK() bool {
+	return r == nil || (r.Ret == 0 && r.ErrCode == 0)
+}
+
+func (r *BaseResponse) EffectiveCode() int {
+	if r == nil {
+		return 0
+	}
+	if r.Ret != 0 {
+		return r.Ret
+	}
+	return r.ErrCode
+}
+
+func (r *BaseResponse) IsSessionExpired() bool {
+	return r != nil && (r.Ret == RetSessionExpired || r.ErrCode == RetSessionExpired)
+}
+
+func (r *BaseResponse) IsContextInvalid() bool {
+	return r != nil && (r.Ret == RetContextInvalid || r.ErrCode == RetContextInvalid)
+}
+
+func (m *GetUpdatesMeta) IsOK() bool {
+	return m == nil || (m.Ret == 0 && m.ErrCode == 0)
+}
+
+func (m *GetUpdatesMeta) IsSessionExpired() bool {
+	return m != nil && (m.Ret == RetSessionExpired || m.ErrCode == RetSessionExpired)
+}
+
+func (r *GetUploadURLResponse) IsOK() bool {
+	return r == nil || (r.Ret == 0 && r.ErrCode == 0)
+}
+
+func (r *GetUploadURLResponse) IsSessionExpired() bool {
+	return r != nil && (r.Ret == RetSessionExpired || r.ErrCode == RetSessionExpired)
+}
+
+func ParseBaseResponse(raw []byte) (*BaseResponse, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return &BaseResponse{Ret: 0}, nil
+	}
+	var resp BaseResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 type GetUploadURLRequest struct {
 	FileKey     string `json:"filekey"`
 	MediaType   int    `json:"media_type"`
@@ -145,10 +198,29 @@ type Client struct {
 	cdnBaseURL string
 }
 
+func defaultTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 2 * time.Second,
+	}
+}
+
 func NewClient() *Client {
+	// Keep Client.Timeout = 0 so long-polling (up to 120s) and large CDN uploads
+	// are governed exclusively by per-request context.WithTimeout.
 	return &Client{
 		httpClient: &http.Client{
-			Timeout: 60 * time.Second,
+			Timeout:   0,
+			Transport: defaultTransport(),
 		},
 		cdnBaseURL: CDNUploadBaseURL,
 	}
@@ -156,7 +228,10 @@ func NewClient() *Client {
 
 func NewClientWithHTTP(hc *http.Client, cdnBaseURL string) *Client {
 	if hc == nil {
-		hc = &http.Client{Timeout: 60 * time.Second}
+		hc = &http.Client{
+			Timeout:   0,
+			Transport: defaultTransport(),
+		}
 	}
 	if cdnBaseURL == "" {
 		cdnBaseURL = CDNUploadBaseURL
@@ -292,9 +367,11 @@ func (c *Client) NotifyStart(ctx context.Context, baseURL, token string) (*BaseR
 	if err != nil {
 		return nil, err
 	}
-	var resp BaseResponse
-	_ = json.Unmarshal(raw, &resp)
-	return &resp, nil
+	resp, err := ParseBaseResponse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse notifystart resp: %w", err)
+	}
+	return resp, nil
 }
 
 func (c *Client) NotifyStop(ctx context.Context, baseURL, token string) (*BaseResponse, error) {
@@ -302,9 +379,11 @@ func (c *Client) NotifyStop(ctx context.Context, baseURL, token string) (*BaseRe
 	if err != nil {
 		return nil, err
 	}
-	var resp BaseResponse
-	_ = json.Unmarshal(raw, &resp)
-	return &resp, nil
+	resp, err := ParseBaseResponse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse notifystop resp: %w", err)
+	}
+	return resp, nil
 }
 
 func (c *Client) GetConfig(ctx context.Context, baseURL, token, ilinkUserID, contextToken string) (*BaseResponse, error) {
@@ -319,9 +398,11 @@ func (c *Client) GetConfig(ctx context.Context, baseURL, token, ilinkUserID, con
 	if err != nil {
 		return nil, err
 	}
-	var resp BaseResponse
-	_ = json.Unmarshal(raw, &resp)
-	return &resp, nil
+	resp, err := ParseBaseResponse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse getconfig resp: %w", err)
+	}
+	return resp, nil
 }
 
 func (c *Client) SendMessage(ctx context.Context, baseURL, token string, msg WeixinMessage) (*BaseResponse, []byte, error) {
@@ -331,11 +412,11 @@ func (c *Client) SendMessage(ctx context.Context, baseURL, token string, msg Wei
 	if err != nil {
 		return nil, nil, err
 	}
-	var resp BaseResponse
-	if err := json.Unmarshal(raw, &resp); err != nil {
+	resp, err := ParseBaseResponse(raw)
+	if err != nil {
 		return nil, raw, fmt.Errorf("parse sendmessage resp: %w", err)
 	}
-	return &resp, raw, nil
+	return resp, raw, nil
 }
 
 func (c *Client) GetUploadURL(ctx context.Context, baseURL, token string, req GetUploadURLRequest) (*GetUploadURLResponse, error) {
@@ -410,7 +491,10 @@ func (c *Client) UploadMedia(ctx context.Context, baseURL, token, toUserID strin
 	if err != nil {
 		return nil, err
 	}
-	if upResp.Ret != 0 {
+	if upResp.IsSessionExpired() {
+		return nil, ErrUpstreamSessionExpired
+	}
+	if !upResp.IsOK() {
 		return nil, fmt.Errorf("getuploadurl ret=%d errcode=%d errmsg=%s", upResp.Ret, upResp.ErrCode, upResp.ErrMsg)
 	}
 
@@ -419,36 +503,72 @@ func (c *Client) UploadMedia(ctx context.Context, baseURL, token, toUserID strin
 		return nil, fmt.Errorf("getuploadurl returned empty upload url")
 	}
 
-	cdnReq, err := http.NewRequestWithContext(ctx, http.MethodPost, cdnURL, bytes.NewReader(encrypted))
-	if err != nil {
-		return nil, err
-	}
-	cdnReq.Header.Set("Content-Type", "application/octet-stream")
-	cdnRes, err := c.httpClient.Do(cdnReq)
-	if err != nil {
-		return nil, fmt.Errorf("cdn upload: %w", err)
-	}
-	defer cdnRes.Body.Close()
-	if cdnRes.StatusCode < 200 || cdnRes.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(io.LimitReader(cdnRes.Body, 4096))
-		errHdr := cdnRes.Header.Get("x-error-message")
-		return nil, fmt.Errorf("cdn upload HTTP %d: %s %s", cdnRes.StatusCode, errHdr, string(errBody))
-	}
-
-	downloadParam := cdnRes.Header.Get("x-encrypted-param")
-	if downloadParam == "" {
-		downloadParam = cdnRes.Header.Get("x-encrypted-query-param")
-	}
-	if downloadParam == "" {
-		downloadParam = upResp.UploadParam
-	}
-	if downloadParam == "" && upResp.UploadFullURL != "" {
-		if parsed, err := url.Parse(upResp.UploadFullURL); err == nil {
-			downloadParam = parsed.Query().Get("encrypted_query_param")
+	const maxAttempts = 3
+	var downloadParam string
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if attempt > 1 {
+			backoff := time.Duration(attempt-1) * 750 * time.Millisecond
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
+
+		reqCtx := ctx
+		var reqCancel context.CancelFunc
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			reqCtx, reqCancel = context.WithTimeout(ctx, 120*time.Second)
+		}
+
+		cdnReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, cdnURL, bytes.NewReader(encrypted))
+		if err != nil {
+			if reqCancel != nil {
+				reqCancel()
+			}
+			return nil, err
+		}
+		cdnReq.Header.Set("Content-Type", "application/octet-stream")
+		cdnRes, err := c.httpClient.Do(cdnReq)
+		if err != nil {
+			if reqCancel != nil {
+				reqCancel()
+			}
+			lastErr = fmt.Errorf("cdn upload attempt %d: %w", attempt, err)
+			continue
+		}
+
+		param := cdnRes.Header.Get("x-encrypted-param")
+		if param == "" {
+			param = cdnRes.Header.Get("x-encrypted-query-param")
+		}
+		errHdr := cdnRes.Header.Get("x-error-message")
+		errBody, _ := io.ReadAll(io.LimitReader(cdnRes.Body, 4096))
+		cdnRes.Body.Close()
+		if reqCancel != nil {
+			reqCancel()
+		}
+
+		if cdnRes.StatusCode >= 200 && cdnRes.StatusCode < 300 && param != "" {
+			downloadParam = param
+			lastErr = nil
+			break
+		}
+		if cdnRes.StatusCode >= 400 && cdnRes.StatusCode < 500 && cdnRes.StatusCode != http.StatusTooManyRequests {
+			return nil, fmt.Errorf("cdn upload HTTP %d: %s %s", cdnRes.StatusCode, errHdr, string(errBody))
+		}
+		if param == "" && cdnRes.StatusCode >= 200 && cdnRes.StatusCode < 300 {
+			lastErr = fmt.Errorf("cdn upload attempt %d missing x-encrypted-param header", attempt)
+			continue
+		}
+		lastErr = fmt.Errorf("cdn upload attempt %d HTTP %d: %s %s", attempt, cdnRes.StatusCode, errHdr, string(errBody))
 	}
 	if downloadParam == "" {
-		return nil, fmt.Errorf("cdn upload missing x-encrypted-param header")
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("cdn upload failed without download param")
 	}
 
 	return &UploadResult{

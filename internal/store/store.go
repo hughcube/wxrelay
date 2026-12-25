@@ -50,34 +50,42 @@ type PushKeyView struct {
 	UseCount   int64  `json:"use_count"`
 }
 
+type ContextTokenEntry struct {
+	Token     string `json:"token"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
 const FixedPushPathPrefix = "p_9f3c7a1e8b4d2f60"
 
 type persistedState struct {
-	Version              int                       `json:"version"`
-	ChatKeyHash          string                    `json:"chat_key_hash"`
-	ChatKeyPrefix        string                    `json:"chat_key_prefix"`
-	EncryptedChatKey     string                    `json:"encrypted_chat_key,omitempty"`
-	ChatKeyRotatedAt     int64                     `json:"chat_key_rotated_at"`
-	PushKeys             map[string]*PushKeyRecord `json:"push_keys"`
-	EncryptedBotToken    string                    `json:"encrypted_bot_token,omitempty"`
-	UpstreamBaseURL      string                    `json:"upstream_base_url,omitempty"`
-	BotID                string                    `json:"bot_id,omitempty"`
-	OwnerUserID          string                    `json:"owner_user_id,omitempty"`
-	LoginUpdatedAt       int64                     `json:"login_updated_at,omitempty"`
-	GetUpdatesBuf        string                    `json:"get_updates_buf,omitempty"`
-	ContextToken         string                    `json:"context_token,omitempty"`
-	ContextTokenUserID   string                    `json:"context_token_user_id,omitempty"`
-	ContextTokenUpdated  int64                     `json:"context_token_updated_at,omitempty"`
-	PendingReplayEnabled *bool                     `json:"pending_replay_enabled,omitempty"`
+	Version              int                           `json:"version"`
+	ChatKeyHash          string                        `json:"chat_key_hash"`
+	ChatKeyPrefix        string                        `json:"chat_key_prefix"`
+	EncryptedChatKey     string                        `json:"encrypted_chat_key,omitempty"`
+	ChatKeyRotatedAt     int64                         `json:"chat_key_rotated_at"`
+	PushKeys             map[string]*PushKeyRecord     `json:"push_keys"`
+	EncryptedBotToken    string                        `json:"encrypted_bot_token,omitempty"`
+	UpstreamBaseURL      string                        `json:"upstream_base_url,omitempty"`
+	BotID                string                        `json:"bot_id,omitempty"`
+	OwnerUserID          string                        `json:"owner_user_id,omitempty"`
+	LoginUpdatedAt       int64                         `json:"login_updated_at,omitempty"`
+	GetUpdatesBuf        string                        `json:"get_updates_buf,omitempty"`
+	ContextTokens        map[string]*ContextTokenEntry `json:"context_tokens,omitempty"`
+	// Legacy single-slot fields kept for seamless migration on load()
+	ContextToken         string                        `json:"context_token,omitempty"`
+	ContextTokenUserID   string                        `json:"context_token_user_id,omitempty"`
+	ContextTokenUpdated  int64                         `json:"context_token_updated_at,omitempty"`
+	PendingReplayEnabled *bool                         `json:"pending_replay_enabled,omitempty"`
 }
 
 type Store struct {
-	mu        sync.RWMutex
-	dataDir   string
-	statePath string
-	masterKey [32]byte
-	state     persistedState
-	botToken  string // decrypted in-memory copy
+	mu          sync.RWMutex
+	dataDir     string
+	statePath   string
+	pendingPath string
+	masterKey   [32]byte
+	state       persistedState
+	botToken    string // decrypted in-memory copy
 }
 
 func Open(dataDir, masterKeyRaw string) (*Store, error) {
@@ -91,9 +99,10 @@ func Open(dataDir, masterKeyRaw string) (*Store, error) {
 	}
 
 	s := &Store{
-		dataDir:   dataDir,
-		statePath: filepath.Join(dataDir, "state.json"),
-		masterKey: mk,
+		dataDir:     dataDir,
+		statePath:   filepath.Join(dataDir, "state.json"),
+		pendingPath: filepath.Join(dataDir, "pending.enc"),
+		masterKey:   mk,
 	}
 
 	if err := s.load(); err != nil {
@@ -105,6 +114,9 @@ func Open(dataDir, masterKeyRaw string) (*Store, error) {
 		if err := s.saveLocked(); err != nil {
 			return nil, err
 		}
+	}
+	if s.state.ContextTokens == nil {
+		s.state.ContextTokens = make(map[string]*ContextTokenEntry)
 	}
 
 	return s, nil
@@ -217,6 +229,27 @@ func (s *Store) load() error {
 	}
 	if st.PushKeys == nil {
 		st.PushKeys = make(map[string]*PushKeyRecord)
+	}
+	if st.ContextTokens == nil {
+		st.ContextTokens = make(map[string]*ContextTokenEntry)
+	}
+	// Migrate legacy single-slot context_token into per-user map
+	if st.ContextToken != "" {
+		uid := st.ContextTokenUserID
+		if uid == "" {
+			uid = st.OwnerUserID
+		}
+		if uid != "" {
+			if _, exists := st.ContextTokens[uid]; !exists {
+				st.ContextTokens[uid] = &ContextTokenEntry{
+					Token:     st.ContextToken,
+					UpdatedAt: st.ContextTokenUpdated,
+				}
+			}
+		}
+		st.ContextToken = ""
+		st.ContextTokenUserID = ""
+		st.ContextTokenUpdated = 0
 	}
 	if st.EncryptedBotToken != "" {
 		tok, err := s.decrypt(st.EncryptedBotToken)
@@ -443,24 +476,37 @@ func (s *Store) ValidatePushKey(candidate string) (keyID string, keyName string,
 	}
 	got := []byte(hashToken(candidate))
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// Fast-path check under read lock to avoid write-lock contention on invalid keys
+	s.mu.RLock()
+	matchedID := ""
 	for _, rec := range s.state.PushKeys {
 		if !rec.Enabled {
 			continue
 		}
 		if subtle.ConstantTimeCompare(got, []byte(rec.Hash)) == 1 {
-			now := time.Now().Unix()
-			rec.UseCount++
-			shouldSave := now-rec.LastUsedAt >= 60
-			rec.LastUsedAt = now
-			if shouldSave {
-				_ = s.saveLocked()
-			}
-			return rec.ID, rec.Name, true
+			matchedID = rec.ID
+			break
 		}
 	}
-	return "", "", false
+	s.mu.RUnlock()
+	if matchedID == "" {
+		return "", "", false
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, exists := s.state.PushKeys[matchedID]
+	if !exists || !rec.Enabled {
+		return "", "", false
+	}
+	now := time.Now().Unix()
+	rec.UseCount++
+	shouldSave := now-rec.LastUsedAt >= 60
+	rec.LastUsedAt = now
+	if shouldSave {
+		_ = s.saveLocked()
+	}
+	return rec.ID, rec.Name, true
 }
 
 // ── Upstream WeChat Credentials & Context Token ────────────
@@ -472,12 +518,12 @@ func (s *Store) SaveCredentials(creds Credentials) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Switching to a different bot clears stale cursor and context_token
-	if s.state.BotID != "" && creds.BotID != "" && s.state.BotID != creds.BotID {
+	// Switching to a different bot or owner clears stale cursor and per-user context_tokens
+	botChanged := s.state.BotID != "" && creds.BotID != "" && s.state.BotID != creds.BotID
+	ownerChanged := s.state.OwnerUserID != "" && creds.UserID != "" && s.state.OwnerUserID != creds.UserID
+	if botChanged || ownerChanged {
 		s.state.GetUpdatesBuf = ""
-		s.state.ContextToken = ""
-		s.state.ContextTokenUserID = ""
-		s.state.ContextTokenUpdated = 0
+		s.state.ContextTokens = make(map[string]*ContextTokenEntry)
 	}
 	s.botToken = creds.BotToken
 	s.state.EncryptedBotToken = enc
@@ -499,10 +545,14 @@ func (s *Store) ClearCredentials() error {
 	s.state.OwnerUserID = ""
 	s.state.LoginUpdatedAt = 0
 	s.state.GetUpdatesBuf = ""
-	s.state.ContextToken = ""
-	s.state.ContextTokenUserID = ""
-	s.state.ContextTokenUpdated = 0
+	s.state.ContextTokens = make(map[string]*ContextTokenEntry)
 	return s.saveLocked()
+}
+
+func (s *Store) OwnerUserID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.state.OwnerUserID
 }
 
 func (s *Store) GetCredentials() (Credentials, bool) {
@@ -537,35 +587,106 @@ func (s *Store) SetUpdatesBuf(buf string) error {
 }
 
 func (s *Store) UpdateContextToken(userID, token string) (changed bool, err error) {
-	if token == "" {
+	userID = strings.TrimSpace(userID)
+	token = strings.TrimSpace(token)
+	if userID == "" || token == "" {
 		return false, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now().Unix()
-	same := s.state.ContextToken == token && (userID == "" || s.state.ContextTokenUserID == userID)
-	s.state.ContextToken = token
-	if userID != "" {
-		s.state.ContextTokenUserID = userID
-		if s.state.OwnerUserID == "" {
-			s.state.OwnerUserID = userID
-		}
+	if s.state.ContextTokens == nil {
+		s.state.ContextTokens = make(map[string]*ContextTokenEntry)
 	}
-	s.state.ContextTokenUpdated = now
+	now := time.Now().Unix()
+	prev := s.state.ContextTokens[userID]
+	same := prev != nil && prev.Token == token
+	if s.state.OwnerUserID == "" {
+		s.state.OwnerUserID = userID
+	}
+	// Persist immediately if token changed, otherwise debounce timestamp updates to every 60s
+	if same && now-prev.UpdatedAt < 60 {
+		prev.UpdatedAt = now
+		return false, nil
+	}
+	s.state.ContextTokens[userID] = &ContextTokenEntry{
+		Token:     token,
+		UpdatedAt: now,
+	}
 	if err := s.saveLocked(); err != nil {
 		return false, err
 	}
 	return !same, nil
 }
 
-func (s *Store) GetContextToken() (userID string, token string, updatedAt int64) {
+func (s *Store) GetContextTokenForUser(targetUserID string) (resolvedUserID string, token string, updatedAt int64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	uid := s.state.ContextTokenUserID
+	uid := strings.TrimSpace(targetUserID)
 	if uid == "" {
 		uid = s.state.OwnerUserID
 	}
-	return uid, s.state.ContextToken, s.state.ContextTokenUpdated
+	if uid != "" {
+		if entry, ok := s.state.ContextTokens[uid]; ok && entry != nil {
+			return uid, entry.Token, entry.UpdatedAt
+		}
+		return uid, "", 0
+	}
+	// Fallback only when OwnerUserID is unknown: pick most recently active user
+	var bestUID string
+	var best *ContextTokenEntry
+	for u, entry := range s.state.ContextTokens {
+		if entry != nil && entry.Token != "" && (best == nil || entry.UpdatedAt > best.UpdatedAt) {
+			bestUID = u
+			best = entry
+		}
+	}
+	if best != nil {
+		return bestUID, best.Token, best.UpdatedAt
+	}
+	return "", "", 0
+}
+
+func (s *Store) GetContextToken() (userID string, token string, updatedAt int64) {
+	return s.GetContextTokenForUser("")
+}
+
+// ── Encrypted Persistent Pending Replay Queue ──────────────
+
+func (s *Store) SavePendingJSON(raw []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(raw) == 0 {
+		if err := os.Remove(s.pendingPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	enc, err := s.encrypt(string(raw))
+	if err != nil {
+		return fmt.Errorf("encrypt pending queue: %w", err)
+	}
+	return atomicWriteFile(s.pendingPath, []byte(enc), 0o600)
+}
+
+func (s *Store) LoadPendingJSON() ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	raw, err := os.ReadFile(s.pendingPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	enc := strings.TrimSpace(string(raw))
+	if enc == "" {
+		return nil, nil
+	}
+	pt, err := s.decrypt(enc)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt pending queue: %w", err)
+	}
+	return []byte(pt), nil
 }
 
 func (s *Store) PendingReplayEnabled(defaultVal bool) bool {

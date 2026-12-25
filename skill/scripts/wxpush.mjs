@@ -164,6 +164,9 @@ function encryptAesEcb(buf, keyBuf) {
 
 async function pushFileDirectCDN(cfg, filePath, filename, asType, caption) {
   const rawBuf = fs.readFileSync(filePath);
+  if (rawBuf.length === 0) {
+    throw new PushError("EMPTY_FILE", `Cannot push empty 0-byte file: ${filePath}`);
+  }
   const mediaType = detectMediaType(filename, asType);
   const aesKey = crypto.randomBytes(16);
   const aesKeyHex = aesKey.toString("hex");
@@ -180,37 +183,63 @@ async function pushFileDirectCDN(cfg, filePath, filename, asType, caption) {
     aeskey: aesKeyHex,
     no_need_thumb: true,
   });
-  if (!presign.ok || !presign.data || presign.data.ok !== true || !presign.data.upload_url) {
+  if (!presign.ok || !presign.data || presign.data.ok !== true) {
     return presign;
   }
-
-  const cdnRes = await fetchWithTimeout(
-    presign.data.upload_url,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
-      body: new Uint8Array(encrypted),
-    },
-    UPLOAD_TIMEOUT_MS,
-    "WeChat CDN upload"
-  );
-  if (!cdnRes.ok) {
-    const errText = cdnRes.headers.get("x-error-message") || (await cdnRes.text());
-    throw new PushError("CDN_UPLOAD_FAILED", `CDN upload failed HTTP ${cdnRes.status}: ${errText}`, {
-      http_status: cdnRes.status,
+  if (!presign.data.upload_url) {
+    throw new PushError("PRESIGN_INVALID", "media/presign returned ok without upload_url", {
+      http_status: presign.status,
     });
   }
 
-  let downloadParam =
-    cdnRes.headers.get("x-encrypted-param") ||
-    cdnRes.headers.get("x-encrypted-query-param") ||
-    presign.data.upload_param ||
-    "";
-  if (!downloadParam && presign.data.upload_full_url) {
-    downloadParam = new URL(presign.data.upload_full_url).searchParams.get("encrypted_query_param") || "";
+  let downloadParam = "";
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    if (attempt > 1) {
+      await new Promise((r) => setTimeout(r, (attempt - 1) * 750));
+    }
+    try {
+      const cdnRes = await fetchWithTimeout(
+        presign.data.upload_url,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: new Uint8Array(encrypted),
+        },
+        UPLOAD_TIMEOUT_MS,
+        `WeChat CDN upload (attempt ${attempt}/3)`
+      );
+      const param =
+        cdnRes.headers.get("x-encrypted-param") ||
+        cdnRes.headers.get("x-encrypted-query-param") ||
+        "";
+      if (cdnRes.ok && param) {
+        downloadParam = param;
+        lastErr = null;
+        break;
+      }
+      const errText = cdnRes.headers.get("x-error-message") || (await cdnRes.text());
+      if (cdnRes.status >= 400 && cdnRes.status < 500 && cdnRes.status !== 429) {
+        throw new PushError("CDN_UPLOAD_FAILED", `CDN upload failed HTTP ${cdnRes.status}: ${errText}`, {
+          http_status: cdnRes.status,
+        });
+      }
+      lastErr = new PushError(
+        "CDN_UPLOAD_FAILED",
+        cdnRes.ok
+          ? `CDN upload attempt ${attempt}/3 missing x-encrypted-param header`
+          : `CDN upload attempt ${attempt}/3 HTTP ${cdnRes.status}: ${errText}`,
+        { http_status: cdnRes.status }
+      );
+    } catch (err) {
+      if (err instanceof PushError && err.code === "CDN_UPLOAD_FAILED" && err.extra?.http_status >= 400 && err.extra?.http_status < 500 && err.extra?.http_status !== 429) {
+        throw err;
+      }
+      lastErr = err;
+    }
   }
   if (!downloadParam) {
-    throw new PushError("CDN_UPLOAD_FAILED", "CDN upload response missing x-encrypted-param header");
+    throw lastErr || new PushError("CDN_UPLOAD_FAILED", "CDN upload failed without download param");
   }
 
   const cdnMedia = {
@@ -241,6 +270,9 @@ async function pushFileDirectCDN(cfg, filePath, filename, asType, caption) {
 
 async function pushFileViaServer(cfg, filePath, filename, asType, caption) {
   const rawBuf = fs.readFileSync(filePath);
+  if (rawBuf.length === 0) {
+    throw new PushError("EMPTY_FILE", `Cannot push empty 0-byte file: ${filePath}`);
+  }
   const form = new FormData();
   form.append("file", new Blob([rawBuf]), filename);
   form.append("filename", filename);

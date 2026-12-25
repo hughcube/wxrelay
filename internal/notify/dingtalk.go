@@ -110,7 +110,11 @@ func (d *DingTalk) SendMarkdown(ctx context.Context, eventKey string, cooldown t
 		ErrCode int    `json:"errcode"`
 		ErrMsg  string `json:"errmsg"`
 	}
-	if err := json.Unmarshal(body, &dtResp); err == nil && dtResp.ErrCode != 0 {
+	if err := json.Unmarshal(body, &dtResp); err != nil {
+		d.rollbackCooldown(eventKey)
+		return false, fmt.Errorf("dingtalk non-JSON response: %w (%s)", err, string(body))
+	}
+	if dtResp.ErrCode != 0 {
 		d.rollbackCooldown(eventKey)
 		return false, fmt.Errorf("dingtalk errcode=%d errmsg=%s", dtResp.ErrCode, dtResp.ErrMsg)
 	}

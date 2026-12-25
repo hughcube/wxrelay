@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -192,7 +193,7 @@ func TestLosslessPassthroughAndPushFileAndReplay(t *testing.T) {
 	defer cleanup()
 
 	// 1. Transparent sendmessage preserves arbitrary future/nested fields untouched & swaps token to native bot_token
-	payloadWithUnknownField := `{"msg":{"to_user_id":"owner@im.wechat","item_list":[{"type":4,"file_item":{"media":{"encrypt_query_param":"ep1","aes_key":"ak1","encrypt_type":1},"file_name":"a.pdf","future_field":"must_survive"}}]}}`
+	payloadWithUnknownField := `{"base_info":{"channel_version":"2.1.10"},"msg":{"to_user_id":"owner@im.wechat","context_token":"ct_client","item_list":[{"type":4,"file_item":{"media":{"encrypt_query_param":"ep1","aes_key":"ak1","encrypt_type":1},"file_name":"a.pdf","future_field":"must_survive"}}]}}`
 	req := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/ilink/bot/sendmessage", strings.NewReader(payloadWithUnknownField))
 	req.Host = "api.wxrelay.test"
 	req.Header.Set("Authorization", "Bearer "+chatKey)
@@ -353,6 +354,112 @@ func TestSingleActivePollerTakeoverAndPresignDirectCDN(t *testing.T) {
 	srv.ServeHTTP(sRec, sReq)
 	if sRec.Code != http.StatusOK || !strings.Contains(sRec.Body.String(), `"ok":true`) {
 		t.Fatalf("media/send failed: code=%d body=%s", sRec.Code, sRec.Body.String())
+	}
+}
+
+func TestReliabilityHardeningRegressions(t *testing.T) {
+	var (
+		mode           atomic.Int32 // 0=ok empty body, 1=errcode -2 (ret omitted), 2=errcode -14
+		notifyStopHits atomic.Int32
+		emitInbound    = make(chan string, 2)
+	)
+
+	srv, hub, chatKey, pushKey, pushPrefix, cleanup := setupTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ilink/bot/getupdates":
+			select {
+			case raw := <-emitInbound:
+				_, _ = w.Write([]byte(raw))
+			case <-time.After(60 * time.Millisecond):
+				_, _ = w.Write([]byte(`{"ret":0,"msgs":[]}`))
+			}
+		case "/ilink/bot/sendmessage":
+			switch mode.Load() {
+			case 0:
+				// Empty HTTP 200 body must be treated as success (not 502 JSON parse error)
+				w.WriteHeader(http.StatusOK)
+			case 1:
+				// errcode=-2 without ret field must fail & queue replay (never false-success 200)
+				_, _ = w.Write([]byte(`{"errcode":-2,"errmsg":"context invalid"}`))
+			case 2:
+				_, _ = w.Write([]byte(`{"errcode":-14,"errmsg":"session expired"}`))
+			}
+		case "/ilink/bot/msg/notifystop":
+			notifyStopHits.Add(1)
+			_, _ = w.Write([]byte(`{"ret":0}`))
+		default:
+			_, _ = w.Write([]byte(`{"ret":0}`))
+		}
+	})
+
+	// Seed owner context_token and verify a stranger message does NOT overwrite owner's token
+	_, _ = hub.Store().UpdateContextToken("owner@im.wechat", "ctx_owner_1")
+	_, _ = hub.Store().UpdateContextToken("stranger@im.wechat", "ctx_stranger_99")
+	uid, tok, _ := hub.Store().GetContextToken()
+	if uid != "owner@im.wechat" || tok != "ctx_owner_1" {
+		t.Fatalf("stranger overwrote owner context_token: uid=%q tok=%q", uid, tok)
+	}
+
+	// 1. Empty 200 body on sendmessage -> OK
+	mode.Store(0)
+	reqOK := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/"+pushPrefix+"/text", strings.NewReader(`{"text":"empty body ok"}`))
+	reqOK.Host = "api.wxrelay.test"
+	reqOK.Header.Set("Authorization", "Bearer "+pushKey)
+	recOK := httptest.NewRecorder()
+	srv.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("empty 200 sendmessage body should succeed, got %d %s", recOK.Code, recOK.Body.String())
+	}
+
+	// 2. errcode=-2 with omitted ret -> 409 CONTEXT_TOKEN_EXPIRED & queued once
+	mode.Store(1)
+	reqFail := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/"+pushPrefix+"/text", strings.NewReader(`{"text":"must not duplicate"}`))
+	reqFail.Host = "api.wxrelay.test"
+	reqFail.Header.Set("Authorization", "Bearer "+pushKey)
+	recFail := httptest.NewRecorder()
+	srv.ServeHTTP(recFail, reqFail)
+	if recFail.Code != http.StatusConflict {
+		t.Fatalf("errcode=-2 must return 409, got %d %s", recFail.Code, recFail.Body.String())
+	}
+	if cnt := hub.Status().PendingReplayCount; cnt != 1 {
+		t.Fatalf("expected pending_replay_count=1, got %d", cnt)
+	}
+
+	// Trigger replay while upstream STILL returns errcode=-2 -> count MUST stay 1 (no 2x duplication!)
+	emitInbound <- `{"ret":0,"get_updates_buf":"b2","msgs":[{"from_user_id":"owner@im.wechat","message_type":1,"context_token":"ctx_owner_2"}]}`
+	time.Sleep(250 * time.Millisecond)
+	if cnt := hub.Status().PendingReplayCount; cnt != 1 {
+		t.Fatalf("failed replay duplicated pending queue! expected 1, got %d", cnt)
+	}
+
+	// 3. Inter-poll grace window: inbound message arriving right after getupdates returns is buffered, NOT dropped
+	p1 := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/ilink/bot/getupdates", strings.NewReader(`{}`))
+	p1.Host = "api.wxrelay.test"
+	p1.Header.Set("Authorization", "Bearer "+chatKey)
+	p1Ctx, p1Cancel := context.WithTimeout(p1.Context(), 80*time.Millisecond)
+	defer p1Cancel()
+	w1 := httptest.NewRecorder()
+	srv.ServeHTTP(w1, p1.WithContext(p1Ctx))
+
+	// Now chat harness is between polls (grace window active); emit inbound message
+	emitInbound <- `{"ret":0,"get_updates_buf":"b3","msgs":[{"from_user_id":"owner@im.wechat","message_type":1,"context_token":"ctx_owner_3","item_list":[{"type":1,"text_item":{"text":"between-polls"}}]}]}`
+	time.Sleep(150 * time.Millisecond)
+
+	p2 := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/ilink/bot/getupdates", strings.NewReader(`{}`))
+	p2.Host = "api.wxrelay.test"
+	p2.Header.Set("Authorization", "Bearer "+chatKey)
+	p2Ctx, p2Cancel := context.WithTimeout(p2.Context(), 500*time.Millisecond)
+	defer p2Cancel()
+	w2 := httptest.NewRecorder()
+	srv.ServeHTTP(w2, p2.WithContext(p2Ctx))
+	if w2.Code != http.StatusOK || !strings.Contains(w2.Body.String(), "between-polls") {
+		t.Fatalf("inbound message in inter-poll gap was lost: code=%d body=%s", w2.Code, w2.Body.String())
+	}
+
+	// 4. Graceful container Stop() MUST NOT send /ilink/bot/msg/notifystop
+	cleanup()
+	if notifyStopHits.Load() != 0 {
+		t.Fatalf("Hub.Stop() must NOT call /ilink/bot/msg/notifystop on restart, got %d hits", notifyStopHits.Load())
 	}
 }
 

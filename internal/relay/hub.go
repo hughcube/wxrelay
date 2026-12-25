@@ -3,9 +3,11 @@ package relay
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,20 +21,23 @@ import (
 )
 
 var (
-	ErrNotLoggedIn     = errors.New("wechat bot is not logged in")
-	ErrSessionExpired  = errors.New("wechat session expired (ret=-14), please re-scan QR code")
-	ErrNoContextToken  = errors.New("no context_token available yet, send any message to ClawBot on WeChat first")
-	ErrContextExpired  = errors.New("wechat context_token expired or rate-limited (ret=-2)")
-	ErrPollerReplaced  = errors.New("getupdates poller superseded by a newer connection")
-	ErrSendQueueFull   = errors.New("outbound send queue is full")
+	ErrNotLoggedIn    = errors.New("wechat bot is not logged in")
+	ErrSessionExpired = errors.New("wechat session expired (ret=-14), please re-scan QR code")
+	ErrNoContextToken = errors.New("no context_token available yet, send any message to ClawBot on WeChat first")
+	ErrContextExpired = errors.New("wechat context_token expired or rate-limited (ret=-2)")
+	ErrPollerReplaced = errors.New("getupdates poller superseded by a newer connection")
+	ErrSendQueueFull  = errors.New("outbound send queue is full")
 )
+
+const chatHarnessGraceWindow = 35 * time.Second
 
 type PendingItem struct {
 	ID        string              `json:"id"`
 	Source    string              `json:"source"`
 	Summary   string              `json:"summary"`
 	ToUserID  string              `json:"to_user_id"`
-	Items     []ilink.MessageItem `json:"-"`
+	Items     []ilink.MessageItem `json:"items"`
+	Caption   string              `json:"caption,omitempty"`
 	CreatedAt int64               `json:"created_at"`
 }
 
@@ -66,19 +71,20 @@ type StatusSnapshot struct {
 }
 
 type PushOutcome struct {
-	OK           bool   `json:"ok"`
-	QueuedReplay bool   `json:"queued_replay,omitempty"`
-	Code         string `json:"code,omitempty"`
-	Message      string `json:"message,omitempty"`
-	WeixinRet    int    `json:"weixin_ret,omitempty"`
-	TokenAgeSec  int64  `json:"context_token_age_sec,omitempty"`
+	OK             bool   `json:"ok"`
+	QueuedReplay   bool   `json:"queued_replay,omitempty"`
+	Code           string `json:"code,omitempty"`
+	Message        string `json:"message,omitempty"`
+	WeixinRet      int    `json:"weixin_ret,omitempty"`
+	TokenAgeSec    int64  `json:"context_token_age_sec,omitempty"`
+	CaptionWarning string `json:"caption_warning,omitempty"`
 }
 
 type sendJob struct {
-	ctx      context.Context
-	rawBody  []byte // non-nil for transparent chat harness pass-through
-	msg      *ilink.WeixinMessage
-	respCh   chan sendJobResult
+	ctx     context.Context
+	rawBody []byte // non-nil for transparent chat harness pass-through
+	msg     *ilink.WeixinMessage
+	respCh  chan sendJobResult
 }
 
 type sendJobResult struct {
@@ -95,8 +101,10 @@ type Hub struct {
 	ilink    *ilink.Client
 	dingtalk *notify.DingTalk
 
-	rootCtx    context.Context
-	rootCancel context.CancelFunc
+	rootCtx        context.Context
+	rootCancel     context.CancelFunc
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
 
 	// Upstream poller lifecycle
 	pollerMu     sync.Mutex
@@ -110,26 +118,30 @@ type Hub struct {
 	lastHeartbeatAt int64
 
 	// Downstream single active chat harness poller
-	chatMu            sync.Mutex
-	chatEpoch         uint64
-	chatActiveCancel  context.CancelFunc
-	chatActiveRemote  string
-	chatOnline        bool
-	chatQueue         chan []byte
-	conflictTimes     []time.Time
-	conflictPeers     map[string]time.Time
-	pollerConflict    bool
+	chatMu           sync.Mutex
+	chatEpoch        uint64
+	chatActiveCancel context.CancelFunc
+	chatActiveRemote string
+	chatOnline       bool
+	chatLastSeenAt   time.Time
+	chatQueue        chan []byte
+	conflictTimes    []time.Time
+	conflictPeers    map[string]time.Time
+	pollerConflict   bool
 
 	// Outbound serialized send queue (high priority for chat harness, normal for push)
-	highPriCh chan sendJob
-	lowPriCh  chan sendJob
+	highPriCh  chan sendJob
+	lowPriCh   chan sendJob
 	queueDepth atomic.Int32
+	sendStopCh chan struct{}
+	sendStopMu sync.Once
 	senderDone chan struct{}
 
-	// In-memory pending replay queue on ret=-2 (never persisted to disk)
+	// Encrypted disk-backed pending replay queue on ret=-2
 	pendingMu    sync.Mutex
 	pendingItems []PendingItem
 	replaying    atomic.Bool
+	replayAgain  atomic.Bool
 
 	// Browser QR login session
 	qrMu      sync.Mutex
@@ -138,38 +150,55 @@ type Hub struct {
 }
 
 func NewHub(cfg config.Config, st *store.Store, cli *ilink.Client, dt *notify.DingTalk) *Hub {
-	ctx, cancel := context.WithCancel(context.Background())
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	shutCtx, shutCancel := context.WithCancel(rootCtx)
 	return &Hub{
-		cfg:           cfg,
-		store:         st,
-		ilink:         cli,
-		dingtalk:      dt,
-		rootCtx:       ctx,
-		rootCancel:    cancel,
-		chatQueue:     make(chan []byte, 100),
-		conflictPeers: make(map[string]time.Time),
-		highPriCh:     make(chan sendJob, 64),
-		lowPriCh:      make(chan sendJob, 128),
-		senderDone:    make(chan struct{}),
-		heartbeatOK:   true,
+		cfg:            cfg,
+		store:          st,
+		ilink:          cli,
+		dingtalk:       dt,
+		rootCtx:        rootCtx,
+		rootCancel:     rootCancel,
+		shutdownCtx:    shutCtx,
+		shutdownCancel: shutCancel,
+		chatQueue:      make(chan []byte, 100),
+		conflictPeers:  make(map[string]time.Time),
+		highPriCh:      make(chan sendJob, 64),
+		lowPriCh:       make(chan sendJob, 128),
+		sendStopCh:     make(chan struct{}),
+		senderDone:     make(chan struct{}),
+		heartbeatOK:    true,
 	}
 }
 
 func (h *Hub) Start() {
+	h.loadPersistedPending()
 	go h.runSendWorker()
 	if _, ok := h.store.GetCredentials(); ok {
 		h.restartUpstreamPoller()
 	}
 }
 
+// BeginShutdown unblocks downstream long-polling getupdates handlers before httpServer.Shutdown
+// so container restarts do not stall for 15s waiting on idle 30s polls.
+func (h *Hub) BeginShutdown() {
+	h.shutdownCancel()
+}
+
+// Stop gracefully stops the upstream poller and drains queued outbound sends.
+// IMPORTANT: Does NOT send /ilink/bot/msg/notifystop on container restart/deploy,
+// because notifystop tells Tencent the bot is offline and breaks active delivery.
+// Only explicit Logout() sends notifystop.
 func (h *Hub) Stop(drainTimeout time.Duration) {
-	h.stopUpstreamPoller(true)
-	h.rootCancel()
+	h.shutdownCancel()
+	h.stopUpstreamPoller(false)
+	h.sendStopMu.Do(func() { close(h.sendStopCh) })
 
 	select {
 	case <-h.senderDone:
 	case <-time.After(drainTimeout):
 	}
+	h.rootCancel()
 }
 
 func (h *Hub) Store() *store.Store {
@@ -196,6 +225,7 @@ func (h *Hub) restartUpstreamPoller() {
 
 	h.stateMu.Lock()
 	h.sessionExpired = false
+	h.heartbeatOK = true
 	h.stateMu.Unlock()
 
 	h.pollerMu.Lock()
@@ -244,17 +274,34 @@ func (h *Hub) runUpstreamPoller(ctx context.Context, done chan struct{}) {
 	}
 	baseURL := h.upstreamBaseURL(creds)
 
-	// Declare active-receive state on startup (v2.1.10 liveness signal)
-	startCtx, startCancel := context.WithTimeout(ctx, 10*time.Second)
-	if resp, err := h.ilink.NotifyStart(startCtx, baseURL, creds.BotToken); err != nil {
-		log.Printf("[upstream] notifystart error: %v", err)
-	} else if resp != nil && resp.Ret != 0 {
-		log.Printf("[upstream] notifystart ret=%d errcode=%d errmsg=%s", resp.Ret, resp.ErrCode, resp.ErrMsg)
+	// Declare active-receive state on startup with bounded retries (v2.1.10 liveness signal)
+	for attempt := 1; attempt <= 3; attempt++ {
+		startCtx, startCancel := context.WithTimeout(ctx, 10*time.Second)
+		resp, err := h.ilink.NotifyStart(startCtx, baseURL, creds.BotToken)
+		startCancel()
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil && resp.IsOK() {
+			break
+		}
+		if err == nil && resp.IsSessionExpired() {
+			h.handleSessionExpired("notifystart")
+			return
+		}
+		if err != nil {
+			log.Printf("[upstream] notifystart attempt %d/3 error: %v", attempt, err)
+		} else {
+			log.Printf("[upstream] notifystart attempt %d/3 ret=%d errcode=%d errmsg=%s", attempt, resp.Ret, resp.ErrCode, resp.ErrMsg)
+		}
+		if attempt < 3 {
+			select {
+			case <-time.After(time.Duration(attempt) * time.Second):
+			case <-ctx.Done():
+				return
+			}
+		}
 	}
-	startCancel()
-
-	// Start 5-minute getconfig keepalive heartbeat
-	go h.runHeartbeat(ctx, baseURL, creds.BotToken)
 
 	consecutiveErrors := 0
 	pollTimeout := 35 * time.Second
@@ -275,13 +322,19 @@ func (h *Hub) runUpstreamPoller(ctx context.Context, done chan struct{}) {
 			if ctx.Err() != nil {
 				return
 			}
-			// Long-poll timeout is normal; continue immediately
+			// Long-poll timeout is normal keepalive liveness; continue immediately
 			if errors.Is(err, context.DeadlineExceeded) {
+				consecutiveErrors = 0
+				h.markHeartbeat(true)
 				continue
 			}
 			consecutiveErrors++
 			backoff := time.Duration(minInt(consecutiveErrors*2, 30)) * time.Second
 			log.Printf("[upstream] getupdates error (%d): %v; retry in %s", consecutiveErrors, err, backoff)
+			if consecutiveErrors >= 3 {
+				h.markHeartbeat(false)
+				h.notifyUpstreamDegraded("getupdates", fmt.Sprintf("连续 %d 次网络/请求失败：%v", consecutiveErrors, err))
+			}
 			select {
 			case <-time.After(backoff):
 			case <-ctx.Done():
@@ -290,12 +343,34 @@ func (h *Hub) runUpstreamPoller(ctx context.Context, done chan struct{}) {
 			continue
 		}
 
-		consecutiveErrors = 0
-		if meta != nil {
-			if meta.Ret == ilink.RetSessionExpired || meta.ErrCode == ilink.RetSessionExpired {
-				h.handleSessionExpired("getupdates")
+		if meta != nil && meta.IsSessionExpired() {
+			h.handleSessionExpired("getupdates")
+			return
+		}
+		if meta != nil && !meta.IsOK() {
+			consecutiveErrors++
+			backoff := time.Duration(minInt(consecutiveErrors*2, 30)) * time.Second
+			log.Printf("[upstream] getupdates business error (%d): ret=%d errcode=%d errmsg=%s; retry in %s",
+				consecutiveErrors, meta.Ret, meta.ErrCode, meta.ErrMsg, backoff)
+			if consecutiveErrors >= 3 {
+				h.markHeartbeat(false)
+				h.notifyUpstreamDegraded("getupdates", fmt.Sprintf("连续 %d 次业务错误：ret=%d errcode=%d errmsg=%s",
+					consecutiveErrors, meta.Ret, meta.ErrCode, meta.ErrMsg))
+			}
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
 				return
 			}
+			continue
+		}
+
+		// Healthy getupdates response doubles as real-time 35s liveness heartbeat
+		consecutiveErrors = 0
+		h.markHeartbeat(true)
+		h.dingtalk.ResetCooldown("upstream_degraded")
+
+		if meta != nil {
 			if meta.LongPollingTimeoutMs >= 5000 && meta.LongPollingTimeoutMs <= 120000 {
 				pollTimeout = time.Duration(meta.LongPollingTimeoutMs) * time.Millisecond
 			}
@@ -303,60 +378,40 @@ func (h *Hub) runUpstreamPoller(ctx context.Context, done chan struct{}) {
 				_ = h.store.SetUpdatesBuf(meta.GetUpdatesBuf)
 			}
 
-			// Side-tap: capture latest context_token from ANY inbound user message (text, image, file, voice, etc.)
-			refreshed := false
+			// Side-tap: capture latest context_token per user from ANY inbound user message
+			tokenUpdated := false
+			tokenChanged := false
 			for _, m := range meta.Msgs {
-				if m.ContextToken != "" && (m.MessageType == ilink.MessageTypeUser || m.MessageType == 0) {
-					if _, err := h.store.UpdateContextToken(m.FromUserID, m.ContextToken); err == nil {
-						refreshed = true
+				if m.FromUserID != "" && m.ContextToken != "" && (m.MessageType == ilink.MessageTypeUser || m.MessageType == 0) {
+					changed, err := h.store.UpdateContextToken(m.FromUserID, m.ContextToken)
+					if err == nil {
+						tokenUpdated = true
+						if changed {
+							tokenChanged = true
+						}
 					}
 				}
 			}
-			if refreshed {
+			if tokenUpdated {
 				h.dingtalk.ResetCooldown("context_expired")
 				go h.flushPendingReplay()
 			}
 
-			// Forward unmodified raw JSON bytes to the active chat harness (if any)
+			// Forward unmodified raw JSON bytes to the active chat harness (with grace-window buffering)
 			if len(meta.Msgs) > 0 {
-				log.Printf("[upstream] getupdates received %d msg(s), context_token_refreshed=%v", len(meta.Msgs), refreshed)
+				log.Printf("[upstream] getupdates received %d msg(s), context_token_updated=%v changed=%v",
+					len(meta.Msgs), tokenUpdated, tokenChanged)
 				h.enqueueForChatHarness(raw)
 			}
 		}
 	}
 }
 
-func (h *Hub) runHeartbeat(ctx context.Context, baseURL, token string) {
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			userID, ctxTok, _ := h.store.GetContextToken()
-			hbCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			resp, err := h.ilink.GetConfig(hbCtx, baseURL, token, userID, ctxTok)
-			cancel()
-
-			ok := err == nil && (resp == nil || resp.Ret == 0)
-			h.stateMu.Lock()
-			h.heartbeatOK = ok
-			h.lastHeartbeatAt = time.Now().Unix()
-			h.stateMu.Unlock()
-
-			if resp != nil && (resp.Ret == ilink.RetSessionExpired || resp.ErrCode == ilink.RetSessionExpired) {
-				h.handleSessionExpired("heartbeat")
-				return
-			}
-			if err != nil {
-				log.Printf("[upstream] heartbeat getconfig error: %v", err)
-			} else if resp != nil && resp.Ret != 0 {
-				log.Printf("[upstream] heartbeat getconfig ret=%d errcode=%d errmsg=%s", resp.Ret, resp.ErrCode, resp.ErrMsg)
-			}
-		}
-	}
+func (h *Hub) markHeartbeat(ok bool) {
+	h.stateMu.Lock()
+	h.heartbeatOK = ok
+	h.lastHeartbeatAt = time.Now().Unix()
+	h.stateMu.Unlock()
 }
 
 func (h *Hub) handleSessionExpired(source string) {
@@ -366,14 +421,18 @@ func (h *Hub) handleSessionExpired(source string) {
 	h.heartbeatOK = false
 	h.stateMu.Unlock()
 
-	if already {
-		return
+	if !already {
+		log.Printf("[upstream] session expired (ret=-14) detected by %s; stopping upstream poller", source)
+		// Ensure upstream poller stops even when expiration is first detected by PushItems / Presign / Proxy
+		go h.stopUpstreamPoller(false)
 	}
-	log.Printf("[upstream] session expired (ret=-14) detected by %s; poller paused", source)
+
 	adminURL := ""
 	if h.cfg.AdminHost != "" {
 		adminURL = "https://" + h.cfg.AdminHost
 	}
+	// Rely on DingTalk's own 1h cooldown (which rolls back automatically on network failure)
+	// so a transient DingTalk failure never permanently silences expiration alerts.
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -388,11 +447,32 @@ func (h *Hub) handleSessionExpired(source string) {
 	}()
 }
 
+func (h *Hub) notifyUpstreamDegraded(source, detail string) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		body := fmt.Sprintf("### ⚠️ WxRelay 上游通道异常\n\n- **来源**：`%s`\n- **详情**：%s\n- **说明**：服务正在指数退避重试，如持续异常请检查服务器网络或微信接口状态", source, detail)
+		_, err := h.dingtalk.SendMarkdown(ctx, "upstream_degraded", 30*time.Minute, "WxRelay 上游通道异常", body)
+		if err != nil {
+			log.Printf("[dingtalk] notify upstream_degraded failed: %v", err)
+		}
+	}()
+}
+
+// ── Downstream Single-Active Chat Harness Proxy ────────────
+
+func (h *Hub) isChatHarnessActiveLocked() bool {
+	if h.chatOnline {
+		return true
+	}
+	return !h.chatLastSeenAt.IsZero() && time.Since(h.chatLastSeenAt) < chatHarnessGraceWindow
+}
+
 func (h *Hub) enqueueForChatHarness(raw []byte) {
 	h.chatMu.Lock()
-	online := h.chatOnline
+	active := h.isChatHarnessActiveLocked()
 	h.chatMu.Unlock()
-	if !online {
+	if !active {
 		return
 	}
 	cp := make([]byte, len(raw))
@@ -412,7 +492,9 @@ func (h *Hub) enqueueForChatHarness(raw []byte) {
 	}
 }
 
-// WaitForChatUpdates implements single-active-poller takeover with epoch tracking and anti-ping-pong conflict alert.
+// WaitForChatUpdates implements single-active-poller takeover with epoch tracking,
+// inter-poll grace-window buffering (zero dropped messages between consecutive polls),
+// and shutdown awareness.
 func (h *Hub) WaitForChatUpdates(ctx context.Context, remoteAddr string, waitTimeout time.Duration) ([]byte, error) {
 	if _, ok := h.store.GetCredentials(); !ok {
 		return nil, ErrNotLoggedIn
@@ -436,6 +518,7 @@ func (h *Hub) WaitForChatUpdates(ctx context.Context, remoteAddr string, waitTim
 	h.chatActiveCancel = myCancel
 	h.chatActiveRemote = remoteAddr
 	h.chatOnline = true
+	h.chatLastSeenAt = time.Now()
 
 	conflictTriggered := false
 	var conflictPeersSnapshot []string
@@ -469,7 +552,6 @@ func (h *Hub) WaitForChatUpdates(ctx context.Context, remoteAddr string, waitTim
 			}
 		}
 	} else {
-		// Clear conflict banner once steady
 		if len(h.conflictTimes) > 0 && time.Since(h.conflictTimes[len(h.conflictTimes)-1]) > 60*time.Second {
 			h.pollerConflict = false
 		}
@@ -478,12 +560,6 @@ func (h *Hub) WaitForChatUpdates(ctx context.Context, remoteAddr string, waitTim
 
 	if conflictTriggered {
 		go h.notifyPollerConflict(conflictPeersSnapshot)
-		// Mild anti-ping-pong cooldown when thrashing
-		select {
-		case <-time.After(3 * time.Second):
-		case <-myCtx.Done():
-			return nil, ErrPollerReplaced
-		}
 	}
 
 	defer func() {
@@ -491,6 +567,7 @@ func (h *Hub) WaitForChatUpdates(ctx context.Context, remoteAddr string, waitTim
 		if h.chatEpoch == myEpoch {
 			h.chatActiveCancel = nil
 			h.chatOnline = false
+			h.chatLastSeenAt = time.Now()
 		}
 		h.chatMu.Unlock()
 	}()
@@ -507,6 +584,9 @@ func (h *Hub) WaitForChatUpdates(ctx context.Context, remoteAddr string, waitTim
 	case <-timer.C:
 		buf := h.store.GetUpdatesBuf()
 		return []byte(fmt.Sprintf(`{"ret":0,"msgs":[],"get_updates_buf":%q}`, buf)), nil
+	case <-h.shutdownCtx.Done():
+		buf := h.store.GetUpdatesBuf()
+		return []byte(fmt.Sprintf(`{"ret":0,"msgs":[],"get_updates_buf":%q}`, buf)), nil
 	case <-myCtx.Done():
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -518,7 +598,7 @@ func (h *Hub) WaitForChatUpdates(ctx context.Context, remoteAddr string, waitTim
 func (h *Hub) notifyPollerConflict(peers []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	body := fmt.Sprintf("### ⚠️ WxRelay 检测到主聊天双开冲突\n\n- **60 秒内多次抢占** `/ilink/bot/getupdates`\n- **来源地址**：`%v`\n- **建议**：请检查是否同时运行了两个主聊天 Harness（如未关闭小龙虾又启动了 dsh）", peers)
+	body := fmt.Sprintf("### ⚠️ WxRelay 检测到主聊天双开冲突\n\n- **60 秒内多次抢占** `/ilink/bot/getupdates`\n- **来源地址**：`%v`\n- **建议**：请检查是否同时运行了两个主聊天 Harness（如未关闭小龙虾又启动了 Octop/dsh）", peers)
 	_, err := h.dingtalk.SendMarkdown(ctx, "poller_conflict", 10*time.Minute, "WxRelay 检测到主聊天双开冲突", body)
 	if err != nil {
 		log.Printf("[dingtalk] notify poller_conflict failed: %v", err)
@@ -540,9 +620,6 @@ func (h *Hub) runSendWorker() {
 				case <-job.ctx.Done():
 					job.respCh <- sendJobResult{err: job.ctx.Err()}
 					return
-				case <-h.rootCtx.Done():
-					job.respCh <- sendJobResult{err: h.rootCtx.Err()}
-					return
 				}
 			}
 		}
@@ -554,15 +631,31 @@ func (h *Hub) runSendWorker() {
 		}
 		baseURL := h.upstreamBaseURL(creds)
 
+		reqCtx := job.ctx
+		var reqCancel context.CancelFunc
+		if _, hasDeadline := job.ctx.Deadline(); !hasDeadline {
+			reqCtx, reqCancel = context.WithTimeout(job.ctx, 25*time.Second)
+		}
+
 		if job.rawBody != nil {
-			status, ct, body, err := h.ilink.RawPost(job.ctx, baseURL, "/ilink/bot/sendmessage", creds.BotToken, job.rawBody)
-			lastSent = time.Now()
+			status, ct, body, err := h.ilink.RawPost(reqCtx, baseURL, "/ilink/bot/sendmessage", creds.BotToken, job.rawBody)
+			if reqCancel != nil {
+				reqCancel()
+			}
+			if err == nil {
+				lastSent = time.Now()
+			}
 			job.respCh <- sendJobResult{status: status, contentType: ct, rawBody: body, err: err}
 			return
 		}
 
-		resp, body, err := h.ilink.SendMessage(job.ctx, baseURL, creds.BotToken, *job.msg)
-		lastSent = time.Now()
+		resp, body, err := h.ilink.SendMessage(reqCtx, baseURL, creds.BotToken, *job.msg)
+		if reqCancel != nil {
+			reqCancel()
+		}
+		if err == nil {
+			lastSent = time.Now()
+		}
 		job.respCh <- sendJobResult{status: 200, contentType: "application/json", rawBody: body, baseResp: resp, err: err}
 	}
 
@@ -580,8 +673,8 @@ func (h *Hub) runSendWorker() {
 			process(job)
 		case job := <-h.lowPriCh:
 			process(job)
-		case <-h.rootCtx.Done():
-			// Drain remaining jobs best-effort before exit
+		case <-h.sendStopCh:
+			// Cleanly drain remaining queued jobs before exit
 			for {
 				select {
 				case job := <-h.highPriCh:
@@ -596,20 +689,75 @@ func (h *Hub) runSendWorker() {
 	}
 }
 
+// ensureProxySendDefaults preserves raw bytes whenever the downstream harness already provides
+// base_info and context_token; only fills missing base_info or missing context_token defensively.
+func (h *Hub) ensureProxySendDefaults(rawBody []byte) []byte {
+	var top map[string]any
+	if err := json.Unmarshal(rawBody, &top); err != nil || top == nil {
+		return rawBody
+	}
+	modified := false
+	if _, hasBase := top["base_info"]; !hasBase {
+		top["base_info"] = map[string]string{"channel_version": ilink.ChannelVersion}
+		modified = true
+	}
+	if msgObj, ok := top["msg"].(map[string]any); ok && msgObj != nil {
+		ct, _ := msgObj["context_token"].(string)
+		if strings.TrimSpace(ct) == "" {
+			toUID, _ := msgObj["to_user_id"].(string)
+			if _, cachedTok, _ := h.store.GetContextTokenForUser(toUID); cachedTok != "" {
+				msgObj["context_token"] = cachedTok
+				modified = true
+			}
+		}
+	}
+	if !modified {
+		return rawBody
+	}
+	out, err := json.Marshal(top)
+	if err != nil {
+		return rawBody
+	}
+	return out
+}
+
 func (h *Hub) ProxySendMessageRaw(ctx context.Context, rawBody []byte) (int, string, []byte, error) {
 	if _, ok := h.store.GetCredentials(); !ok {
 		return 0, "", nil, ErrNotLoggedIn
 	}
+	if h.IsSessionExpired() {
+		return 200, "application/json; charset=utf-8",
+			[]byte(fmt.Sprintf(`{"ret":%d,"errcode":%d,"errmsg":"wechat session expired"}`, ilink.RetSessionExpired, ilink.RetSessionExpired)),
+			nil
+	}
+
+	outbound := h.ensureProxySendDefaults(rawBody)
 	resCh := make(chan sendJobResult, 1)
-	job := sendJob{ctx: ctx, rawBody: rawBody, respCh: resCh}
+	job := sendJob{ctx: ctx, rawBody: outbound, respCh: resCh}
 	select {
 	case h.highPriCh <- job:
 		h.queueDepth.Add(1)
 	default:
+		h.notifyUpstreamDegraded("chat_proxy", "发送队列已满（highPriCh），主聊天回复被拒绝")
 		return 0, "", nil, ErrSendQueueFull
 	}
 	select {
 	case res := <-resCh:
+		if res.err == nil && len(res.rawBody) > 0 {
+			if parsed, err := ilink.ParseBaseResponse(res.rawBody); err == nil {
+				if parsed.IsSessionExpired() {
+					h.handleSessionExpired("chat_proxy")
+				} else if parsed.IsContextInvalid() {
+					log.Printf("[ilink] chat_proxy sendmessage ret=%d errcode=%d errmsg=%s", parsed.Ret, parsed.ErrCode, parsed.ErrMsg)
+					_, _, upd := h.store.GetContextToken()
+					age := int64(0)
+					if upd > 0 {
+						age = time.Now().Unix() - upd
+					}
+					h.notifyContextExpired("chat-harness", "主聊天回复", false, parsed.EffectiveCode(), age)
+				}
+			}
+		}
 		return res.status, res.contentType, res.rawBody, res.err
 	case <-ctx.Done():
 		return 0, "", nil, ctx.Err()
@@ -621,11 +769,35 @@ func (h *Hub) ProxyRawPost(ctx context.Context, path string, rawBody []byte) (in
 	if !ok {
 		return 0, "", nil, ErrNotLoggedIn
 	}
-	return h.ilink.RawPost(ctx, h.upstreamBaseURL(creds), path, creds.BotToken, rawBody)
+	if h.IsSessionExpired() {
+		return 200, "application/json; charset=utf-8",
+			[]byte(fmt.Sprintf(`{"ret":%d,"errcode":%d,"errmsg":"wechat session expired"}`, ilink.RetSessionExpired, ilink.RetSessionExpired)),
+			nil
+	}
+	reqCtx := ctx
+	var reqCancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, reqCancel = context.WithTimeout(ctx, 25*time.Second)
+	}
+	defer func() {
+		if reqCancel != nil {
+			reqCancel()
+		}
+	}()
+
+	status, ct, body, err := h.ilink.RawPost(reqCtx, h.upstreamBaseURL(creds), path, creds.BotToken, rawBody)
+	if err == nil && len(body) > 0 {
+		if parsed, perr := ilink.ParseBaseResponse(body); perr == nil && parsed.IsSessionExpired() {
+			h.handleSessionExpired("chat_proxy:" + path)
+		}
+	}
+	return status, ct, body, err
 }
 
-// PushItems sends text or media items via the shared queue, handling ret=-2 pending replay & DingTalk notifications.
-func (h *Hub) PushItems(ctx context.Context, source, summary, toUserID string, items []ilink.MessageItem) PushOutcome {
+// ── Push Delivery & Encrypted Persistent Replay ────────────
+
+// sendItemsOnce executes a single send attempt via lowPriCh without queuing or alerting.
+func (h *Hub) sendItemsOnce(ctx context.Context, toUserID string, items []ilink.MessageItem) PushOutcome {
 	if _, ok := h.store.GetCredentials(); !ok {
 		return PushOutcome{OK: false, Code: "NOT_LOGGED_IN", Message: ErrNotLoggedIn.Error()}
 	}
@@ -633,29 +805,23 @@ func (h *Hub) PushItems(ctx context.Context, source, summary, toUserID string, i
 		return PushOutcome{OK: false, Code: "SESSION_EXPIRED", Message: ErrSessionExpired.Error(), WeixinRet: ilink.RetSessionExpired}
 	}
 
-	cachedUser, ctxToken, updatedAt := h.store.GetContextToken()
-	if toUserID == "" {
-		toUserID = cachedUser
-	}
+	resolvedUser, ctxToken, updatedAt := h.store.GetContextTokenForUser(toUserID)
 	ageSec := int64(0)
 	if updatedAt > 0 {
 		ageSec = time.Now().Unix() - updatedAt
 	}
-	if toUserID == "" || ctxToken == "" {
-		queued := h.maybeQueuePending(source, summary, toUserID, items)
-		h.notifyContextExpired(source, summary, queued, -2, ageSec)
+	if resolvedUser == "" || ctxToken == "" {
 		return PushOutcome{
-			OK:           false,
-			QueuedReplay: queued,
-			Code:         "NO_CONTEXT_TOKEN",
-			Message:      ErrNoContextToken.Error(),
-			TokenAgeSec:  ageSec,
+			OK:          false,
+			Code:        "NO_CONTEXT_TOKEN",
+			Message:     ErrNoContextToken.Error(),
+			TokenAgeSec: ageSec,
 		}
 	}
 
 	msg := ilink.WeixinMessage{
 		FromUserID:   "",
-		ToUserID:     toUserID,
+		ToUserID:     resolvedUser,
 		ClientID:     ilink.NewClientID(),
 		MessageType:  ilink.MessageTypeBot,
 		MessageState: ilink.MessageStateFinish,
@@ -668,45 +834,144 @@ func (h *Hub) PushItems(ctx context.Context, source, summary, toUserID string, i
 	case h.lowPriCh <- sendJob{ctx: ctx, msg: &msg, respCh: resCh}:
 		h.queueDepth.Add(1)
 	default:
-		return PushOutcome{OK: false, Code: "QUEUE_FULL", Message: ErrSendQueueFull.Error()}
+		return PushOutcome{OK: false, Code: "QUEUE_FULL", Message: ErrSendQueueFull.Error(), TokenAgeSec: ageSec}
 	}
 
 	var res sendJobResult
 	select {
 	case res = <-resCh:
 	case <-ctx.Done():
-		return PushOutcome{OK: false, Code: "CANCELED", Message: ctx.Err().Error()}
+		return PushOutcome{OK: false, Code: "CANCELED", Message: ctx.Err().Error(), TokenAgeSec: ageSec}
 	}
 
 	if res.err != nil {
 		return PushOutcome{OK: false, Code: "UPSTREAM_ERROR", Message: res.err.Error(), TokenAgeSec: ageSec}
 	}
-	ret := 0
-	if res.baseResp != nil {
-		ret = res.baseResp.Ret
-	}
-	if ret == 0 {
+	if res.baseResp.IsOK() {
 		return PushOutcome{OK: true, TokenAgeSec: ageSec}
 	}
-	if ret == ilink.RetSessionExpired {
+	if res.baseResp.IsSessionExpired() {
 		h.handleSessionExpired("push")
-		return PushOutcome{OK: false, Code: "SESSION_EXPIRED", Message: ErrSessionExpired.Error(), WeixinRet: ret, TokenAgeSec: ageSec}
+		return PushOutcome{
+			OK:          false,
+			Code:        "SESSION_EXPIRED",
+			Message:     ErrSessionExpired.Error(),
+			WeixinRet:   res.baseResp.EffectiveCode(),
+			TokenAgeSec: ageSec,
+		}
+	}
+	if res.baseResp.IsContextInvalid() {
+		codeVal := res.baseResp.EffectiveCode()
+		return PushOutcome{
+			OK:          false,
+			Code:        "CONTEXT_TOKEN_EXPIRED",
+			Message:     fmt.Sprintf("wechat sendmessage failed (code=%d errmsg=%s), send any message to ClawBot on WeChat to refresh", codeVal, res.baseResp.ErrMsg),
+			WeixinRet:   codeVal,
+			TokenAgeSec: ageSec,
+		}
 	}
 
-	// Typically ret=-2 (context_token expired or rate-limited)
-	queued := h.maybeQueuePending(source, summary, toUserID, items)
-	h.notifyContextExpired(source, summary, queued, ret, ageSec)
+	codeVal := res.baseResp.EffectiveCode()
 	return PushOutcome{
-		OK:           false,
-		QueuedReplay: queued,
-		Code:         "CONTEXT_TOKEN_EXPIRED",
-		Message:      fmt.Sprintf("wechat sendmessage failed (ret=%d), send any message to ClawBot on WeChat to refresh", ret),
-		WeixinRet:    ret,
-		TokenAgeSec:  ageSec,
+		OK:          false,
+		Code:        "UPSTREAM_BUSINESS_ERROR",
+		Message:     fmt.Sprintf("wechat sendmessage rejected (ret=%d errcode=%d errmsg=%s)", res.baseResp.Ret, res.baseResp.ErrCode, res.baseResp.ErrMsg),
+		WeixinRet:   codeVal,
+		TokenAgeSec: ageSec,
 	}
 }
 
-func (h *Hub) maybeQueuePending(source, summary, toUserID string, items []ilink.MessageItem) bool {
+// PushItems sends text or media items via the shared queue, handling ret=-2 persistent replay & DingTalk alerts.
+func (h *Hub) PushItems(ctx context.Context, source, summary, toUserID string, items []ilink.MessageItem) PushOutcome {
+	return h.PushItemsWithCaption(ctx, source, summary, toUserID, items, "")
+}
+
+// PushItemsWithCaption sends items and optional follow-up caption text atomically with replay support.
+func (h *Hub) PushItemsWithCaption(ctx context.Context, source, summary, toUserID string, items []ilink.MessageItem, caption string) PushOutcome {
+	caption = strings.TrimSpace(caption)
+	out := h.sendItemsOnce(ctx, toUserID, items)
+
+	if out.OK {
+		if caption != "" {
+			capOut := h.sendItemsOnce(ctx, toUserID, []ilink.MessageItem{
+				{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: caption}},
+			})
+			if !capOut.OK {
+				if capOut.Code == "NO_CONTEXT_TOKEN" || capOut.Code == "CONTEXT_TOKEN_EXPIRED" {
+					q := h.maybeQueuePending(source, "附言", toUserID, []ilink.MessageItem{
+						{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: caption}},
+					}, "")
+					out.CaptionWarning = fmt.Sprintf("caption deferred (%s, queued_replay=%v)", capOut.Code, q)
+				} else {
+					out.CaptionWarning = fmt.Sprintf("caption send failed (%s): %s", capOut.Code, capOut.Message)
+				}
+				log.Printf("[push] source=%s caption warning: %s", source, out.CaptionWarning)
+			}
+		}
+		return out
+	}
+
+	switch out.Code {
+	case "NO_CONTEXT_TOKEN", "CONTEXT_TOKEN_EXPIRED":
+		queued := h.maybeQueuePending(source, summary, toUserID, items, caption)
+		out.QueuedReplay = queued
+		retCode := out.WeixinRet
+		if retCode == 0 {
+			retCode = ilink.RetContextInvalid
+		}
+		h.notifyContextExpired(source, summary, queued, retCode, out.TokenAgeSec)
+	case "UPSTREAM_ERROR", "UPSTREAM_BUSINESS_ERROR", "QUEUE_FULL":
+		h.notifyUpstreamDegraded("push:"+source, fmt.Sprintf("%s -> %s: %s", summary, out.Code, out.Message))
+	}
+	return out
+}
+
+func (h *Hub) loadPersistedPending() {
+	raw, err := h.store.LoadPendingJSON()
+	if err != nil {
+		log.Printf("[pending] load encrypted pending queue failed: %v", err)
+		return
+	}
+	if len(raw) == 0 {
+		return
+	}
+	var loaded []PendingItem
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		log.Printf("[pending] parse pending queue failed: %v", err)
+		return
+	}
+	h.pendingMu.Lock()
+	h.pendingItems = loaded
+	before := len(h.pendingItems)
+	h.prunePendingLocked()
+	after := len(h.pendingItems)
+	if before != after {
+		h.persistPendingLocked()
+	}
+	h.pendingMu.Unlock()
+	if after > 0 {
+		log.Printf("[pending] restored %d pending replay item(s) from encrypted disk store", after)
+	}
+}
+
+func (h *Hub) persistPendingLocked() {
+	if len(h.pendingItems) == 0 {
+		if err := h.store.SavePendingJSON(nil); err != nil {
+			log.Printf("[pending] clear pending.enc failed: %v", err)
+		}
+		return
+	}
+	raw, err := json.Marshal(h.pendingItems)
+	if err != nil {
+		log.Printf("[pending] marshal pending queue failed: %v", err)
+		return
+	}
+	if err := h.store.SavePendingJSON(raw); err != nil {
+		log.Printf("[pending] save pending.enc failed: %v", err)
+	}
+}
+
+func (h *Hub) maybeQueuePending(source, summary, toUserID string, items []ilink.MessageItem, caption string) bool {
 	if !h.store.PendingReplayEnabled(h.cfg.PendingReplayEnabled) {
 		return false
 	}
@@ -714,7 +979,9 @@ func (h *Hub) maybeQueuePending(source, summary, toUserID string, items []ilink.
 	defer h.pendingMu.Unlock()
 	h.prunePendingLocked()
 	if len(h.pendingItems) >= h.cfg.PendingReplayMaxItems {
+		dropped := h.pendingItems[0]
 		h.pendingItems = h.pendingItems[1:]
+		log.Printf("[pending] queue reached max (%d), evicted oldest item id=%s source=%s", h.cfg.PendingReplayMaxItems, dropped.ID, dropped.Source)
 	}
 	id, _ := ilink.RandomHex(6)
 	h.pendingItems = append(h.pendingItems, PendingItem{
@@ -723,8 +990,10 @@ func (h *Hub) maybeQueuePending(source, summary, toUserID string, items []ilink.
 		Summary:   summary,
 		ToUserID:  toUserID,
 		Items:     items,
+		Caption:   caption,
 		CreatedAt: time.Now().Unix(),
 	})
+	h.persistPendingLocked()
 	return true
 }
 
@@ -744,34 +1013,95 @@ func (h *Hub) prunePendingLocked() {
 
 func (h *Hub) flushPendingReplay() {
 	if !h.replaying.CompareAndSwap(false, true) {
+		h.replayAgain.Store(true)
 		return
 	}
-	defer h.replaying.Store(false)
-
-	h.pendingMu.Lock()
-	h.prunePendingLocked()
-	if len(h.pendingItems) == 0 {
-		h.pendingMu.Unlock()
-		return
-	}
-	batch := make([]PendingItem, len(h.pendingItems))
-	copy(batch, h.pendingItems)
-	h.pendingItems = nil
-	h.pendingMu.Unlock()
-
-	var failed []PendingItem
-	for _, item := range batch {
-		ctx, cancel := context.WithTimeout(h.rootCtx, 20*time.Second)
-		out := h.PushItems(ctx, item.Source, item.Summary, item.ToUserID, item.Items)
-		cancel()
-		if !out.OK {
-			failed = append(failed, item)
+	defer func() {
+		h.replaying.Store(false)
+		if h.replayAgain.Swap(false) {
+			go h.flushPendingReplay()
 		}
-	}
-	if len(failed) > 0 {
+	}()
+
+	for {
 		h.pendingMu.Lock()
-		h.pendingItems = append(failed, h.pendingItems...)
+		h.prunePendingLocked()
+		if len(h.pendingItems) == 0 {
+			h.persistPendingLocked()
+			h.pendingMu.Unlock()
+			return
+		}
+		batch := make([]PendingItem, len(h.pendingItems))
+		copy(batch, h.pendingItems)
+		h.pendingItems = nil
+		h.persistPendingLocked()
 		h.pendingMu.Unlock()
+
+		var remaining []PendingItem
+		replayedCount := 0
+		for i, item := range batch {
+			ctx, cancel := context.WithTimeout(h.rootCtx, 25*time.Second)
+			out := h.sendItemsOnce(ctx, item.ToUserID, item.Items)
+			cancel()
+
+			if !out.OK {
+				log.Printf("[pending] replay stopped at item %d/%d id=%s code=%s msg=%s", i+1, len(batch), item.ID, out.Code, out.Message)
+				// Preserve exact order without duplicating; stop immediately on session/context failure
+				if out.Code == "NO_CONTEXT_TOKEN" || out.Code == "CONTEXT_TOKEN_EXPIRED" || out.Code == "SESSION_EXPIRED" || out.Code == "UPSTREAM_ERROR" || out.Code == "QUEUE_FULL" {
+					remaining = append(remaining, batch[i:]...)
+					break
+				}
+				// Drop permanently rejected business error items so they do not poison the queue forever
+				continue
+			}
+
+			replayedCount++
+			if item.Caption != "" {
+				cCtx, cCancel := context.WithTimeout(h.rootCtx, 25*time.Second)
+				capOut := h.sendItemsOnce(cCtx, item.ToUserID, []ilink.MessageItem{
+					{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: item.Caption}},
+				})
+				cCancel()
+				if !capOut.OK && (capOut.Code == "NO_CONTEXT_TOKEN" || capOut.Code == "CONTEXT_TOKEN_EXPIRED" || capOut.Code == "UPSTREAM_ERROR") {
+					capItem := PendingItem{
+						ID:        item.ID + "_cap",
+						Source:    item.Source,
+						Summary:   "附言",
+						ToUserID:  item.ToUserID,
+						Items:     []ilink.MessageItem{{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: item.Caption}}},
+						CreatedAt: item.CreatedAt,
+					}
+					remaining = append(remaining, capItem)
+					remaining = append(remaining, batch[i+1:]...)
+					break
+				}
+			}
+		}
+
+		if replayedCount > 0 {
+			log.Printf("[pending] replayed %d item(s), remaining=%d", replayedCount, len(remaining))
+		}
+
+		if len(remaining) > 0 {
+			h.pendingMu.Lock()
+			combined := append(remaining, h.pendingItems...)
+			if len(combined) > h.cfg.PendingReplayMaxItems {
+				combined = combined[len(combined)-h.cfg.PendingReplayMaxItems:]
+			}
+			h.pendingItems = combined
+			h.prunePendingLocked()
+			h.persistPendingLocked()
+			h.pendingMu.Unlock()
+			return
+		}
+
+		// If new items arrived during replay, loop again
+		h.pendingMu.Lock()
+		more := len(h.pendingItems) > 0
+		h.pendingMu.Unlock()
+		if !more {
+			return
+		}
 	}
 }
 
@@ -781,7 +1111,7 @@ func (h *Hub) notifyContextExpired(source, summary string, queued bool, ret int,
 		defer cancel()
 		status := "未暂存（调用方需重试）"
 		if queued {
-			status = "已暂存在内存，微信回复任意 1 个字后将自动补发"
+			status = "已加密暂存，微信回复任意 1 个字后将自动补发"
 		}
 		ageStr := "未知"
 		if ageSec > 0 {
@@ -805,25 +1135,42 @@ func (h *Hub) PresignUpload(ctx context.Context, req ilink.GetUploadURLRequest) 
 	if !ok {
 		return nil, "", ErrNotLoggedIn
 	}
-	if req.ToUserID == "" {
-		uid, _, _ := h.store.GetContextToken()
-		req.ToUserID = uid
+	if h.IsSessionExpired() {
+		return nil, "", ErrSessionExpired
 	}
-	if req.ToUserID == "" {
+	resolvedUser, ctxToken, _ := h.store.GetContextTokenForUser(req.ToUserID)
+	if resolvedUser == "" || ctxToken == "" {
 		return nil, "", ErrNoContextToken
 	}
-	resp, err := h.ilink.GetUploadURL(ctx, h.upstreamBaseURL(creds), creds.BotToken, req)
+	req.ToUserID = resolvedUser
+
+	reqCtx := ctx
+	var reqCancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, reqCancel = context.WithTimeout(ctx, 25*time.Second)
+	}
+	defer func() {
+		if reqCancel != nil {
+			reqCancel()
+		}
+	}()
+
+	resp, err := h.ilink.GetUploadURL(reqCtx, h.upstreamBaseURL(creds), creds.BotToken, req)
 	if err != nil {
 		return nil, "", err
 	}
-	if resp.Ret == ilink.RetSessionExpired {
+	if resp.IsSessionExpired() {
 		h.handleSessionExpired("presign")
 		return nil, "", ErrSessionExpired
 	}
-	if resp.Ret != 0 {
-		return nil, "", fmt.Errorf("getuploadurl ret=%d errmsg=%s", resp.Ret, resp.ErrMsg)
+	if !resp.IsOK() {
+		return nil, "", fmt.Errorf("getuploadurl ret=%d errcode=%d errmsg=%s", resp.Ret, resp.ErrCode, resp.ErrMsg)
 	}
-	return resp, h.ilink.ResolveCDNUploadURL(resp, req.FileKey), nil
+	uploadURL := h.ilink.ResolveCDNUploadURL(resp, req.FileKey)
+	if uploadURL == "" {
+		return nil, "", fmt.Errorf("getuploadurl returned empty upload_url")
+	}
+	return resp, uploadURL, nil
 }
 
 func (h *Hub) UploadAndPushFile(ctx context.Context, source, toUserID, filename, asType, caption string, data []byte) PushOutcome {
@@ -834,28 +1181,29 @@ func (h *Hub) UploadAndPushFile(ctx context.Context, source, toUserID, filename,
 	if h.IsSessionExpired() {
 		return PushOutcome{OK: false, Code: "SESSION_EXPIRED", Message: ErrSessionExpired.Error(), WeixinRet: ilink.RetSessionExpired}
 	}
-	cachedUser, _, _ := h.store.GetContextToken()
-	if toUserID == "" {
-		toUserID = cachedUser
+	resolvedUser, ctxToken, updatedAt := h.store.GetContextTokenForUser(toUserID)
+	ageSec := int64(0)
+	if updatedAt > 0 {
+		ageSec = time.Now().Unix() - updatedAt
 	}
-	if toUserID == "" {
-		return PushOutcome{OK: false, Code: "NO_CONTEXT_TOKEN", Message: ErrNoContextToken.Error()}
+	if resolvedUser == "" || ctxToken == "" {
+		h.notifyContextExpired(source, fmt.Sprintf("文件: %s (%d bytes)", filename, len(data)), false, ilink.RetContextInvalid, ageSec)
+		return PushOutcome{OK: false, Code: "NO_CONTEXT_TOKEN", Message: ErrNoContextToken.Error(), TokenAgeSec: ageSec}
 	}
 
 	mediaType := ilink.DetectUploadMediaType(filename, asType)
-	upRes, err := h.ilink.UploadMedia(ctx, h.upstreamBaseURL(creds), creds.BotToken, toUserID, data, mediaType)
+	upRes, err := h.ilink.UploadMedia(ctx, h.upstreamBaseURL(creds), creds.BotToken, resolvedUser, data, mediaType)
 	if err != nil {
-		return PushOutcome{OK: false, Code: "UPLOAD_FAILED", Message: err.Error()}
+		if errors.Is(err, ilink.ErrUpstreamSessionExpired) {
+			h.handleSessionExpired("upload")
+			return PushOutcome{OK: false, Code: "SESSION_EXPIRED", Message: ErrSessionExpired.Error(), WeixinRet: ilink.RetSessionExpired, TokenAgeSec: ageSec}
+		}
+		h.notifyUpstreamDegraded("upload:"+source, fmt.Sprintf("文件 %s 上传失败: %v", filename, err))
+		return PushOutcome{OK: false, Code: "UPLOAD_FAILED", Message: err.Error(), TokenAgeSec: ageSec}
 	}
 
 	items := []ilink.MessageItem{ilink.BuildMediaItem(filename, mediaType, upRes)}
-	out := h.PushItems(ctx, source, fmt.Sprintf("文件: %s (%d bytes)", filename, len(data)), toUserID, items)
-	if out.OK && caption != "" {
-		_ = h.PushItems(ctx, source, "附言", toUserID, []ilink.MessageItem{
-			{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: caption}},
-		})
-	}
-	return out
+	return h.PushItemsWithCaption(ctx, source, fmt.Sprintf("文件: %s (%d bytes)", filename, len(data)), resolvedUser, items, caption)
 }
 
 // ── Browser QR Login Flow ──────────────────────────────────
@@ -985,6 +1333,11 @@ func (h *Hub) Logout() error {
 	if err := h.store.ClearCredentials(); err != nil {
 		return err
 	}
+	h.pendingMu.Lock()
+	h.pendingItems = nil
+	h.persistPendingLocked()
+	h.pendingMu.Unlock()
+
 	h.stateMu.Lock()
 	h.sessionExpired = false
 	h.stateMu.Unlock()
@@ -999,7 +1352,8 @@ func (h *Hub) IsSessionExpired() bool {
 
 func (h *Hub) Status() StatusSnapshot {
 	creds, loggedIn := h.store.GetCredentials()
-	uid, ctxTok, updatedAt := h.store.GetContextToken()
+	_, ctxTok, updatedAt := h.store.GetContextToken()
+	ownerUID := h.store.OwnerUserID()
 	ageSec := int64(0)
 	if updatedAt > 0 {
 		ageSec = time.Now().Unix() - updatedAt
@@ -1012,7 +1366,7 @@ func (h *Hub) Status() StatusSnapshot {
 	h.stateMu.RUnlock()
 
 	h.chatMu.Lock()
-	chatOnline := h.chatOnline
+	chatOnline := h.isChatHarnessActiveLocked()
 	chatRemote := h.chatActiveRemote
 	conflict := h.pollerConflict
 	var peers []string
@@ -1032,7 +1386,7 @@ func (h *Hub) Status() StatusSnapshot {
 		LoggedIn:             loggedIn,
 		SessionExpired:       expired,
 		BotID:                creds.BotID,
-		OwnerUserID:          uid,
+		OwnerUserID:          ownerUID,
 		HasContextToken:      ctxTok != "",
 		ContextTokenAgeSec:   ageSec,
 		ContextTokenUpdated:  updatedAt,

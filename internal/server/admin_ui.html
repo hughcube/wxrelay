@@ -620,7 +620,7 @@
         <span class="sub-path">Push Keys</span>
       </h2>
       <div class="btn-group">
-        <button class="sec sm" onclick="toggleReplay()" id="btnReplay">内存暂存补发：-</button>
+        <button class="sec sm" onclick="toggleReplay()" id="btnReplay">加密暂存补发：-</button>
       </div>
     </div>
 
@@ -824,7 +824,7 @@ async function loadOverview() {
     document.getElementById('apiOriginText').textContent = d.api_origin || '-';
     renderChatKey();
     document.getElementById('pushEndpoint').textContent = d.push_endpoint || '-';
-    document.getElementById('btnReplay').textContent = '内存暂存补发：' + (st.pending_replay_enabled ? '开启' : '关闭');
+    document.getElementById('btnReplay').textContent = '加密暂存补发：' + (st.pending_replay_enabled ? '开启' : '关闭');
     renderPushKeysList();
   } catch (e) {
     toast('加载失败：' + e.message);

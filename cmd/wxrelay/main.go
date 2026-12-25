@@ -68,6 +68,7 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	log.Printf("[wxrelay] listening on %s | api_host=%q | admin_host=%q | push_prefix=/%s | mtls_required=%v | dingtalk=%v",
@@ -90,6 +91,8 @@ func main() {
 		log.Printf("[wxrelay] received %s, shutting down gracefully...", sig)
 	}
 
+	// Unblock downstream long-polling getupdates first so HTTP shutdown finishes immediately
+	hub.BeginShutdown()
 	shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutCtx)

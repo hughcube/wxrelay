@@ -145,6 +145,7 @@ func (s *Server) handleDynamicPushDispatch(w http.ResponseWriter, r *http.Reques
 		st := s.hub.Status()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                       st.LoggedIn && !st.SessionExpired,
+			"ready_to_push":            st.LoggedIn && !st.SessionExpired && st.HasContextToken,
 			"logged_in":                st.LoggedIn,
 			"session_expired":          st.SessionExpired,
 			"has_context_token":        st.HasContextToken,
@@ -152,6 +153,8 @@ func (s *Server) handleDynamicPushDispatch(w http.ResponseWriter, r *http.Reques
 			"context_token_updated_at": st.ContextTokenUpdated,
 			"chat_harness_online":      st.ChatHarnessOnline,
 			"pending_replay_count":     st.PendingReplayCount,
+			"heartbeat_ok":             st.HeartbeatOK,
+			"last_heartbeat_at":        st.LastHeartbeatAt,
 		})
 
 	case "text":
@@ -230,6 +233,10 @@ func (s *Server) handlePushFile(w http.ResponseWriter, r *http.Request, keyName 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "READ_FILE_FAILED", "error": err.Error()})
 		return
 	}
+	if len(data) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "EMPTY_FILE", "error": "cannot push empty 0-byte file"})
+		return
+	}
 	if int64(len(data)) > s.cfg.MaxUploadBytes {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "code": "FILE_TOO_LARGE", "error": "file exceeds max upload limit"})
 		return
@@ -237,11 +244,9 @@ func (s *Server) handlePushFile(w http.ResponseWriter, r *http.Request, keyName 
 
 	filename := strings.TrimSpace(r.FormValue("filename"))
 	if filename == "" && header != nil {
-		filename = filepath.Base(header.Filename)
+		filename = header.Filename
 	}
-	if filename == "" {
-		filename = "attachment.bin"
-	}
+	filename = sanitizeFilename(filename)
 	asType := r.FormValue("as_type")
 	caption := r.FormValue("caption")
 	toUserID := r.FormValue("to_user_id")
@@ -274,7 +279,10 @@ func (s *Server) handlePushMediaPresign(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		code := "PRESIGN_FAILED"
 		status := http.StatusBadGateway
-		if errors.Is(err, relay.ErrSessionExpired) {
+		if errors.Is(err, relay.ErrNotLoggedIn) {
+			code = "NOT_LOGGED_IN"
+			status = http.StatusServiceUnavailable
+		} else if errors.Is(err, relay.ErrSessionExpired) {
 			code = "SESSION_EXPIRED"
 			status = http.StatusServiceUnavailable
 		} else if errors.Is(err, relay.ErrNoContextToken) {
@@ -282,6 +290,10 @@ func (s *Server) handlePushMediaPresign(w http.ResponseWriter, r *http.Request) 
 			status = http.StatusConflict
 		}
 		writeJSON(w, status, map[string]any{"ok": false, "code": code, "error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(uploadURL) == "" {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "code": "PRESIGN_INVALID", "error": "upstream returned empty upload_url"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -315,18 +327,30 @@ func (s *Server) handlePushMediaSend(w http.ResponseWriter, r *http.Request, key
 	if summary == "" {
 		summary = "直传文件/图片"
 	}
-	out := s.hub.PushItems(r.Context(), keyName, summary, req.ToUserID, req.Items)
-	if out.OK && req.Caption != "" {
-		_ = s.hub.PushItems(r.Context(), keyName, "附言", req.ToUserID, []ilink.MessageItem{
-			{Type: ilink.ItemTypeText, TextItem: &ilink.TextItem{Text: req.Caption}},
-		})
-	}
+	out := s.hub.PushItemsWithCaption(r.Context(), keyName, summary, req.ToUserID, req.Items, req.Caption)
 	log.Printf("[push] source=%s type=media_direct ok=%v code=%s ret=%d queued=%v", keyName, out.OK, out.Code, out.WeixinRet, out.QueuedReplay)
 	status := http.StatusOK
 	if !out.OK {
 		status = pushErrorHTTPStatus(out.Code)
 	}
 	writeJSON(w, status, out)
+}
+
+func sanitizeFilename(name string) string {
+	// Normalize Windows backslashes so Linux filepath.Base strips directories cleanly
+	name = strings.ReplaceAll(name, "\\", "/")
+	name = filepath.Base(strings.TrimSpace(name))
+	var b strings.Builder
+	for _, r := range name {
+		if r >= 0x20 && r != 0x7f {
+			b.WriteRune(r)
+		}
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		return "attachment.bin"
+	}
+	return cleaned
 }
 
 func pushErrorHTTPStatus(code string) int {
