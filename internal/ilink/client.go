@@ -18,7 +18,10 @@ import (
 	"time"
 )
 
-var ErrUpstreamSessionExpired = errors.New("upstream wechat session expired (-14)")
+var (
+	ErrUpstreamSessionExpired = errors.New("upstream wechat session expired (-14)")
+	ErrUpstreamContextInvalid = errors.New("upstream wechat context_token expired or rate-limited (-2)")
+)
 
 const (
 	DefaultBaseURL   = "https://ilinkai.weixin.qq.com"
@@ -156,6 +159,20 @@ func (r *GetUploadURLResponse) IsSessionExpired() bool {
 	return r != nil && (r.Ret == RetSessionExpired || r.ErrCode == RetSessionExpired)
 }
 
+func (r *GetUploadURLResponse) IsContextInvalid() bool {
+	return r != nil && (r.Ret == RetContextInvalid || r.ErrCode == RetContextInvalid)
+}
+
+func (r *GetUploadURLResponse) EffectiveCode() int {
+	if r == nil {
+		return 0
+	}
+	if r.Ret != 0 {
+		return r.Ret
+	}
+	return r.ErrCode
+}
+
 func ParseBaseResponse(raw []byte) (*BaseResponse, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return &BaseResponse{Ret: 0}, nil
@@ -237,6 +254,13 @@ func NewClientWithHTTP(hc *http.Client, cdnBaseURL string) *Client {
 		cdnBaseURL = CDNUploadBaseURL
 	}
 	return &Client{httpClient: hc, cdnBaseURL: cdnBaseURL}
+}
+
+// CloseIdleConnections evicts cached HTTP/1.1 & HTTP/2 connections (used when long-polling stalls).
+func (c *Client) CloseIdleConnections() {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 func (c *Client) FetchQRCode(ctx context.Context, baseURL string) (*QRCodeResponse, error) {
@@ -386,25 +410,6 @@ func (c *Client) NotifyStop(ctx context.Context, baseURL, token string) (*BaseRe
 	return resp, nil
 }
 
-func (c *Client) GetConfig(ctx context.Context, baseURL, token, ilinkUserID, contextToken string) (*BaseResponse, error) {
-	payload := map[string]any{}
-	if ilinkUserID != "" {
-		payload["ilink_user_id"] = ilinkUserID
-	}
-	if contextToken != "" {
-		payload["context_token"] = contextToken
-	}
-	raw, err := c.postJSON(ctx, baseURL, "/ilink/bot/getconfig", token, payload)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := ParseBaseResponse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("parse getconfig resp: %w", err)
-	}
-	return resp, nil
-}
-
 func (c *Client) SendMessage(ctx context.Context, baseURL, token string, msg WeixinMessage) (*BaseResponse, []byte, error) {
 	raw, err := c.postJSON(ctx, baseURL, "/ilink/bot/sendmessage", token, map[string]any{
 		"msg": msg,
@@ -493,6 +498,9 @@ func (c *Client) UploadMedia(ctx context.Context, baseURL, token, toUserID strin
 	}
 	if upResp.IsSessionExpired() {
 		return nil, ErrUpstreamSessionExpired
+	}
+	if upResp.IsContextInvalid() {
+		return nil, ErrUpstreamContextInvalid
 	}
 	if !upResp.IsOK() {
 		return nil, fmt.Errorf("getuploadurl ret=%d errcode=%d errmsg=%s", upResp.Ret, upResp.ErrCode, upResp.ErrMsg)

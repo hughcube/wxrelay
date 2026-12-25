@@ -9,7 +9,7 @@ description: 当需要将任务结果、提醒文案、或本地生成的文件/
 
 ## 前置配置（用户侧一次配置）
 
-脚本默认读取 `~/.config/wxrelay/config.json`（也可通过 `WXRELAY_CONFIG` 或 `WXRELAY_BASE_URL` + `WXRELAY_PUSH_KEY` 覆盖）：
+脚本默认读取 `~/.config/wxrelay/config.json`（兼容回退 `~/.config/wx/config.json`，也可通过 `WXRELAY_CONFIG` 或 `WXRELAY_BASE_URL` + `WXRELAY_PUSH_KEY` 覆盖）：
 
 ```json
 {
@@ -50,6 +50,6 @@ description: 当需要将任务结果、提醒文案、或本地生成的文件/
 ## 异常处理指引
 
 - 返回 `code: "CONTEXT_TOKEN_EXPIRED"` / `"NO_CONTEXT_TOKEN"`：
-  - 若 `queued_replay: true`，明确告知用户：**内容/文件已暂存，只需在手机微信给「微信ClawBot」随便回复一个字（如 `1`），服务端将自动补发，无需重跑任务**；
-  - 若 `queued_replay: false`，提醒用户在微信给「微信ClawBot」发任意消息后重试。
+  - 若 `queued_replay: true`，明确告知用户：**内容/文件已加密暂存，只需在手机微信给「微信ClawBot」发送 `/wxr`（不打扰大模型）或任意一个字，服务端将自动补发，无需重跑任务**；
+  - 若 `queued_replay: false`，提醒用户在微信给「微信ClawBot」发 `/wxr` 或任意消息后重试。
 - 返回 `code: "SESSION_EXPIRED"`：告知用户微信登录态已过期（`ret=-14`），需打开 mTLS 管理后台重新扫码续期。

@@ -1,12 +1,14 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hughcube/wxrelay/internal/ilink"
 )
@@ -40,19 +42,23 @@ func escapeForm(prefix string) string {
 	if prefix == "" {
 		return ""
 	}
-	return prefix[:1] + prefix
+	r, _ := utf8.DecodeRuneInString(prefix)
+	if r == utf8.RuneError {
+		return ""
+	}
+	return string(r) + prefix
 }
 
 // matchControlCommand strictly matches single-line pure-text built-in commands under
 // the dedicated namespace prefix (e.g. /wxr, /wxr ping|status|replay|help, plus /wxrelay alias).
-// Also supports doubled-first-char escape (e.g. //wxr ping -> forwards "/wxr ping" to LLM).
+// Also supports doubled-first-rune escape (e.g. //wxr ping -> forwards "/wxr ping" to LLM).
 func matchControlCommand(text, prefix string) (cmd string, escapedText string, matched bool, escaped bool) {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
 		return "", "", false, false
 	}
 
-	// 1. Check escape pass-through first (e.g. //wxr ... or ##wxr ... or //wxrelay ...)
+	// 1. Check escape pass-through first (e.g. //wxr ... or ##wxr ... or ！！wxr ... or //wxrelay ...)
 	escCandidates := []string{escapeForm(prefix)}
 	if !strings.EqualFold(prefix, "/wxrelay") {
 		escCandidates = append(escCandidates, "//wxrelay")
@@ -64,7 +70,8 @@ func matchControlCommand(text, prefix string) (cmd string, escapedText string, m
 		}
 		lowerEsc := strings.ToLower(esc)
 		if lowerTrimmed == lowerEsc || strings.HasPrefix(lowerTrimmed, lowerEsc+" ") || strings.HasPrefix(lowerTrimmed, lowerEsc+"\t") {
-			return "", trimmed[1:], false, true
+			_, firstSize := utf8.DecodeRuneInString(trimmed)
+			return "", trimmed[firstSize:], false, true
 		}
 	}
 
@@ -94,16 +101,22 @@ type inboundMsgInspect struct {
 	MessageType  int    `json:"message_type"`
 	ContextToken string `json:"context_token"`
 	ItemList     []struct {
-		Type     int `json:"type"`
+		Type     int             `json:"type"`
+		RefMsg   json.RawMessage `json:"ref_msg"`
 		TextItem *struct {
 			Text string `json:"text"`
 		} `json:"text_item"`
 	} `json:"item_list"`
 }
 
+func isNullOrEmptyJSON(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	return len(b) == 0 || bytes.Equal(b, []byte("null"))
+}
+
 func rewriteEscapedMsgJSON(rawMsg json.RawMessage, newText string) (json.RawMessage, bool) {
 	var m map[string]any
-	if err := json.Unmarshal(rawMsg, &m); err != nil {
+	if err := decodeJSONUseNumber(rawMsg, &m); err != nil {
 		return rawMsg, false
 	}
 	items, ok := m["item_list"].([]any)
@@ -119,7 +132,7 @@ func rewriteEscapedMsgJSON(rawMsg json.RawMessage, newText string) (json.RawMess
 		return rawMsg, false
 	}
 	ti["text"] = newText
-	out, err := json.Marshal(m)
+	out, err := marshalNoEscapeHTML(m)
 	if err != nil {
 		return rawMsg, false
 	}
@@ -161,10 +174,13 @@ func (h *Hub) filterControlCommands(raw []byte) (forwardRaw []byte, cmds []parse
 			kept = append(kept, rm)
 			continue
 		}
-		// Strictly guard: owner only, user message only, pure single text item only
+		// Strictly guard: owner only, user message only, pure single text item without quote-reply ref_msg
 		isUserMsg := ins.MessageType == ilink.MessageTypeUser || ins.MessageType == 0
 		isOwner := ins.FromUserID != "" && (ownerUID == "" || ins.FromUserID == ownerUID)
-		isPureText := len(ins.ItemList) == 1 && ins.ItemList[0].Type == ilink.ItemTypeText && ins.ItemList[0].TextItem != nil
+		isPureText := len(ins.ItemList) == 1 &&
+			ins.ItemList[0].Type == ilink.ItemTypeText &&
+			ins.ItemList[0].TextItem != nil &&
+			isNullOrEmptyJSON(ins.ItemList[0].RefMsg)
 
 		if !isUserMsg || !isOwner || !isPureText {
 			kept = append(kept, rm)
@@ -199,12 +215,12 @@ func (h *Hub) filterControlCommands(raw []byte) (forwardRaw []byte, cmds []parse
 		return nil, cmds, cfg.Prefix
 	}
 
-	rebuiltMsgs, err := json.Marshal(kept)
+	rebuiltMsgs, err := marshalNoEscapeHTML(kept)
 	if err != nil {
 		return raw, cmds, cfg.Prefix
 	}
 	top["msgs"] = json.RawMessage(rebuiltMsgs)
-	rebuiltTop, err := json.Marshal(top)
+	rebuiltTop, err := marshalNoEscapeHTML(top)
 	if err != nil {
 		return raw, cmds, cfg.Prefix
 	}
@@ -269,11 +285,9 @@ func (h *Hub) buildControlReply(c parsedControlCmd, prefix string) string {
 		if before == 0 {
 			return "当前无暂存待补发消息 ✅"
 		}
-		h.flushPendingReplay()
-		after := h.pendingCountSnapshot()
-		sent := before - after
-		if sent < 0 {
-			sent = 0
+		sent, after, alreadyRunning := h.flushPendingReplaySync()
+		if alreadyRunning {
+			return fmt.Sprintf("后台正在执行暂存补发（当前剩余 %d 条），请稍后发送 %s status 查看结果", after, prefix)
 		}
 		if after == 0 {
 			return fmt.Sprintf("暂存补发完成 ✅（已补发 %d 条，剩余 0 条）", sent)
@@ -331,7 +345,7 @@ func (h *Hub) sendControlReply(ctx context.Context, toUserID, ctxToken, text str
 			return res.err
 		}
 		if res.baseResp.IsSessionExpired() {
-			h.handleSessionExpired("control_reply")
+			h.handleSessionExpired("control_reply", 0)
 			return ErrSessionExpired
 		}
 		if !res.baseResp.IsOK() {

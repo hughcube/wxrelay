@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type Credentials struct {
@@ -55,7 +56,10 @@ type ContextTokenEntry struct {
 	UpdatedAt int64  `json:"updated_at"`
 }
 
-const FixedPushPathPrefix = "p_9f3c7a1e8b4d2f60"
+const (
+	FixedPushPathPrefix = "p_9f3c7a1e8b4d2f60"
+	maxContextTokens    = 1000
+)
 
 type persistedState struct {
 	Version              int                           `json:"version"`
@@ -81,13 +85,14 @@ type persistedState struct {
 }
 
 type Store struct {
-	mu          sync.RWMutex
-	dataDir     string
-	statePath   string
-	pendingPath string
-	masterKey   [32]byte
-	state       persistedState
-	botToken    string // decrypted in-memory copy
+	mu             sync.RWMutex
+	dataDir        string
+	statePath      string
+	pendingPath    string
+	masterKey      [32]byte
+	state          persistedState
+	botToken       string           // decrypted in-memory copy
+	contextSavedAt map[string]int64 // last persisted timestamp per user for accurate 60s debounce
 }
 
 func Open(dataDir, masterKeyRaw string) (*Store, error) {
@@ -101,10 +106,11 @@ func Open(dataDir, masterKeyRaw string) (*Store, error) {
 	}
 
 	s := &Store{
-		dataDir:     dataDir,
-		statePath:   filepath.Join(dataDir, "state.json"),
-		pendingPath: filepath.Join(dataDir, "pending.enc"),
-		masterKey:   mk,
+		dataDir:        dataDir,
+		statePath:      filepath.Join(dataDir, "state.json"),
+		pendingPath:    filepath.Join(dataDir, "pending.enc"),
+		masterKey:      mk,
+		contextSavedAt: make(map[string]int64),
 	}
 
 	if err := s.load(); err != nil {
@@ -119,6 +125,11 @@ func Open(dataDir, masterKeyRaw string) (*Store, error) {
 	}
 	if s.state.ContextTokens == nil {
 		s.state.ContextTokens = make(map[string]*ContextTokenEntry)
+	}
+	for uid, entry := range s.state.ContextTokens {
+		if entry != nil {
+			s.contextSavedAt[uid] = entry.UpdatedAt
+		}
 	}
 
 	return s, nil
@@ -275,7 +286,22 @@ func (s *Store) saveLocked() error {
 
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
@@ -526,6 +552,7 @@ func (s *Store) SaveCredentials(creds Credentials) error {
 	if botChanged || ownerChanged {
 		s.state.GetUpdatesBuf = ""
 		s.state.ContextTokens = make(map[string]*ContextTokenEntry)
+		s.contextSavedAt = make(map[string]int64)
 	}
 	s.botToken = creds.BotToken
 	s.state.EncryptedBotToken = enc
@@ -548,6 +575,7 @@ func (s *Store) ClearCredentials() error {
 	s.state.LoginUpdatedAt = 0
 	s.state.GetUpdatesBuf = ""
 	s.state.ContextTokens = make(map[string]*ContextTokenEntry)
+	s.contextSavedAt = make(map[string]int64)
 	return s.saveLocked()
 }
 
@@ -605,8 +633,9 @@ func (s *Store) UpdateContextToken(userID, token string) (changed bool, err erro
 	if s.state.OwnerUserID == "" {
 		s.state.OwnerUserID = userID
 	}
-	// Persist immediately if token changed, otherwise debounce timestamp updates to every 60s
-	if same && now-prev.UpdatedAt < 60 {
+	// Persist immediately if token changed, otherwise debounce disk writes to every 60s
+	lastSaved := s.contextSavedAt[userID]
+	if same && now-lastSaved < 60 {
 		prev.UpdatedAt = now
 		return false, nil
 	}
@@ -614,10 +643,37 @@ func (s *Store) UpdateContextToken(userID, token string) (changed bool, err erro
 		Token:     token,
 		UpdatedAt: now,
 	}
+	s.pruneContextTokensLocked()
 	if err := s.saveLocked(); err != nil {
 		return false, err
 	}
+	s.contextSavedAt[userID] = now
 	return !same, nil
+}
+
+func (s *Store) pruneContextTokensLocked() {
+	for len(s.state.ContextTokens) > maxContextTokens {
+		var oldestUID string
+		var oldestTS int64
+		for uid, entry := range s.state.ContextTokens {
+			if uid == s.state.OwnerUserID {
+				continue
+			}
+			ts := int64(0)
+			if entry != nil {
+				ts = entry.UpdatedAt
+			}
+			if oldestUID == "" || ts < oldestTS {
+				oldestUID = uid
+				oldestTS = ts
+			}
+		}
+		if oldestUID == "" {
+			break
+		}
+		delete(s.state.ContextTokens, oldestUID)
+		delete(s.contextSavedAt, oldestUID)
+	}
 }
 
 func (s *Store) GetContextTokenForUser(targetUserID string) (resolvedUserID string, token string, updatedAt int64) {
@@ -709,7 +765,8 @@ func (s *Store) SetPendingReplayEnabled(enabled bool) error {
 
 func ValidateControlPrefix(prefix string) (string, error) {
 	p := strings.TrimSpace(prefix)
-	if len(p) < 2 || len(p) > 24 {
+	rc := utf8.RuneCountInString(p)
+	if rc < 2 || rc > 24 {
 		return "", errors.New("control command prefix length must be 2..24 characters")
 	}
 	for _, r := range p {

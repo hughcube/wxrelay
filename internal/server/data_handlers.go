@@ -33,7 +33,7 @@ func (s *Server) handleILinkProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sub := strings.TrimPrefix(r.URL.Path, "/ilink/bot/")
+	sub := strings.Trim(strings.TrimPrefix(r.URL.Path, "/ilink/bot/"), "/")
 	switch sub {
 	case "getupdates":
 		if r.Method != http.MethodPost {
@@ -143,9 +143,10 @@ func (s *Server) handleDynamicPushDispatch(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		st := s.hub.Status()
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":                       st.LoggedIn && !st.SessionExpired,
-			"ready_to_push":            st.LoggedIn && !st.SessionExpired && st.HasContextToken,
+		okStatus := st.LoggedIn && !st.SessionExpired
+		resp := map[string]any{
+			"ok":                       okStatus,
+			"ready_to_push":            okStatus && st.HasContextToken,
 			"logged_in":                st.LoggedIn,
 			"session_expired":          st.SessionExpired,
 			"has_context_token":        st.HasContextToken,
@@ -155,7 +156,15 @@ func (s *Server) handleDynamicPushDispatch(w http.ResponseWriter, r *http.Reques
 			"pending_replay_count":     st.PendingReplayCount,
 			"heartbeat_ok":             st.HeartbeatOK,
 			"last_heartbeat_at":        st.LastHeartbeatAt,
-		})
+		}
+		if !st.LoggedIn {
+			resp["code"] = "NOT_LOGGED_IN"
+			resp["message"] = relay.ErrNotLoggedIn.Error()
+		} else if st.SessionExpired {
+			resp["code"] = "SESSION_EXPIRED"
+			resp["message"] = relay.ErrSessionExpired.Error()
+		}
+		writeJSON(w, http.StatusOK, resp)
 
 	case "text":
 		s.handlePushText(w, r, keyName)
@@ -208,6 +217,18 @@ func (s *Server) handlePushText(w http.ResponseWriter, r *http.Request, keyName 
 func (s *Server) handlePushFile(w http.ResponseWriter, r *http.Request, keyName string) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// Bound concurrent large multipart uploads to prevent OOM on 256MB containers
+	select {
+	case s.uploadSem <- struct{}{}:
+		defer func() { <-s.uploadSem }()
+	default:
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"ok":    false,
+			"code":  "QUEUE_FULL",
+			"error": "too many concurrent file uploads, please retry shortly or use direct CDN mode",
+		})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadBytes+1<<20)
@@ -288,6 +309,9 @@ func (s *Server) handlePushMediaPresign(w http.ResponseWriter, r *http.Request) 
 		} else if errors.Is(err, relay.ErrNoContextToken) {
 			code = "NO_CONTEXT_TOKEN"
 			status = http.StatusConflict
+		} else if errors.Is(err, relay.ErrContextExpired) {
+			code = "CONTEXT_TOKEN_EXPIRED"
+			status = http.StatusConflict
 		}
 		writeJSON(w, status, map[string]any{"ok": false, "code": code, "error": err.Error()})
 		return
@@ -322,6 +346,30 @@ func (s *Server) handlePushMediaSend(w http.ResponseWriter, r *http.Request, key
 	if len(req.Items) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "EMPTY_ITEMS", "error": "items is required"})
 		return
+	}
+	for i := range req.Items {
+		it := &req.Items[i]
+		switch it.Type {
+		case ilink.ItemTypeText:
+			if it.TextItem == nil || strings.TrimSpace(it.TextItem.Text) == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "INVALID_ITEM", "error": "text_item.text is required"})
+				return
+			}
+		case ilink.ItemTypeImage:
+			if it.ImageItem == nil || it.ImageItem.Media == nil || strings.TrimSpace(it.ImageItem.Media.EncryptQueryParam) == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "INVALID_ITEM", "error": "image_item.media.encrypt_query_param is required"})
+				return
+			}
+		case ilink.ItemTypeFile:
+			if it.FileItem == nil || it.FileItem.Media == nil || strings.TrimSpace(it.FileItem.Media.EncryptQueryParam) == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "INVALID_ITEM", "error": "file_item.media.encrypt_query_param is required"})
+				return
+			}
+			it.FileItem.FileName = sanitizeFilename(it.FileItem.FileName)
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "code": "INVALID_ITEM", "error": "unsupported item type"})
+			return
+		}
 	}
 	summary := req.Summary
 	if summary == "" {

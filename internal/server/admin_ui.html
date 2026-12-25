@@ -596,7 +596,7 @@
         <button class="danger-soft sm span-full" onclick="logoutWeChat()">解绑微信</button>
       </div>
     </div>
-    <p class="card-desc">仅允许 1 个主聊天 Harness（OpenClaw / Octop / dsh）接入，100% 原始透传无损。</p>
+    <p class="card-desc">仅允许 1 个主聊天客户端（如 OpenClaw 等兼容 iLink 协议的 Harness）接入，100% 原始透传无损。</p>
     <div class="fields">
       <div class="field">
         <div class="field-label"><span>Bot ID</span></div>
@@ -760,12 +760,13 @@ function renderPushKeysList() {
     const secretText = k.secret
       ? (revealed ? k.secret : maskSecret(k.secret))
       : (k.prefix + '（旧版仅存哈希）');
+    const safeId = escapeHtml(k.id);
     const eyeHtml = k.secret
-      ? `<button class="icon-btn" onclick="togglePushKeyVis('${k.id}')" title="${revealed ? '隐藏明文' : '显示明文'}" aria-label="显示/隐藏 Push Key 明文">${revealed ? EYE_OFF_SVG : EYE_OPEN_SVG}</button>`
+      ? `<button class="icon-btn" data-action="toggle-vis" data-id="${safeId}" title="${revealed ? '隐藏明文' : '显示明文'}" aria-label="显示/隐藏 Push Key 明文">${revealed ? EYE_OFF_SVG : EYE_OPEN_SVG}</button>`
       : '';
     const copyBtns = k.secret
-      ? `<button class="sec sm" onclick="copyPushKey('${k.id}')">复制 Key</button>
-         <button class="sec sm" onclick="copyPushConfig('${k.id}')">复制配置</button>`
+      ? `<button class="sec sm" data-action="copy-key" data-id="${safeId}">复制 Key</button>
+         <button class="sec sm" data-action="copy-cfg" data-id="${safeId}">复制配置</button>`
       : '';
     const item = document.createElement('div');
     item.className = 'key-item';
@@ -788,12 +789,30 @@ function renderPushKeysList() {
         <div class="muted">创建于 ${fmtTime(k.created_at)}</div>
         <div class="key-item-actions">
           ${copyBtns}
-          <button class="sec sm" onclick="togglePushKey('${k.id}', ${!k.enabled})">${k.enabled ? '停用' : '启用'}</button>
-          <button class="danger-soft sm" onclick="deletePushKey('${k.id}', '${escapeHtml(k.name)}')">吊销</button>
+          <button class="sec sm" data-action="toggle-enabled" data-id="${safeId}">${k.enabled ? '停用' : '启用'}</button>
+          <button class="danger-soft sm" data-action="delete" data-id="${safeId}">吊销</button>
         </div>
       </div>`;
     wrap.appendChild(item);
   }
+}
+
+function initPushKeyListDelegation() {
+  const wrap = document.getElementById('pushKeyList');
+  if (!wrap) return;
+  wrap.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-action][data-id]');
+    if (!btn) return;
+    const action = btn.dataset.action;
+    const id = btn.dataset.id;
+    const k = ((overviewData && overviewData.push_keys) || []).find(x => x.id === id);
+    if (!k) return;
+    if (action === 'toggle-vis') togglePushKeyVis(id);
+    else if (action === 'copy-key') copyPushKey(id);
+    else if (action === 'copy-cfg') copyPushConfig(id);
+    else if (action === 'toggle-enabled') togglePushKey(id, !k.enabled);
+    else if (action === 'delete') deletePushKey(id, k.name);
+  });
 }
 
 function toast(msg) {
@@ -818,8 +837,31 @@ function fmtAge(sec) {
   return (sec / 3600).toFixed(1) + ' 小时前';
 }
 
+const DEV_TOKEN_KEY = 'wxrelay_admin_dev_token';
+
+function initDevToken() {
+  try {
+    const u = new URL(window.location.href);
+    const tok = u.searchParams.get('token');
+    if (tok) {
+      sessionStorage.setItem(DEV_TOKEN_KEY, tok);
+      u.searchParams.delete('token');
+      window.history.replaceState({}, '', u.pathname + u.search + u.hash);
+    }
+  } catch {}
+}
+
+function authHeaders(extra = {}) {
+  const headers = { 'Content-Type': 'application/json', ...extra };
+  try {
+    const tok = sessionStorage.getItem(DEV_TOKEN_KEY);
+    if (tok) headers['Authorization'] = 'Bearer ' + tok;
+  } catch {}
+  return headers;
+}
+
 async function api(path, opts = {}) {
-  const res = await fetch(path, { headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) }, ...opts });
+  const res = await fetch(path, { ...opts, headers: authHeaders(opts.headers || {}) });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || data.message || ('HTTP ' + res.status));
   return data;
@@ -1025,7 +1067,8 @@ function renderControlCommand(cfg) {
   if (inp && document.activeElement !== inp) inp.value = prefix;
   const chips = document.getElementById('ctrlChips');
   if (chips) {
-    const esc = prefix.slice(0, 1) + prefix;
+    const firstChar = Array.from(prefix)[0] || '';
+    const esc = firstChar + prefix;
     const list = [
       prefix + '（探活+续期）',
       prefix + ' status',
@@ -1079,7 +1122,7 @@ async function sendTestText() {
   try {
     const res = await fetch('/api/test/text', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(),
       body: JSON.stringify({ text })
     });
     const d = await res.json().catch(() => ({}));
@@ -1101,7 +1144,9 @@ async function sendTestDingTalk() {
   } catch (e) { toast('钉钉发送失败：' + e.message); }
 }
 
+initDevToken();
 initStaticIcons();
+initPushKeyListDelegation();
 loadOverview();
 </script>
 </body>

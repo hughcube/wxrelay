@@ -26,12 +26,12 @@
   - 共享下行串行队列：主聊天回复高优先级插队，多 Agent 并发推送温和节流防限流。
 - **严格三钥隔离**：
   - 腾讯原生 `bot_token` 使用 **AES-256-GCM** 静态加密落盘，永远不出服务器、永不打日志。
-  - 下游严格拆分 `CHAT_KEY`（仅限 `/ilink/bot/*`）与多把独立可吊销的 `PUSH_KEY`（仅限 `/<PREFIX>/*`），数据库仅保存 **SHA-256 哈希**。
-- **单容器单端口 + mTLS 三层防穿透**：
-  - 单容器监听单端口（`:8080`），严格按 `API_HOST` / `ADMIN_HOST` 白名单分流，并在管理面强制二次校验 `X-SSL-Client-Verify == SUCCESS`，杜绝伪造 `Host` / Domain Fronting 穿透。
+  - 下游严格拆分 `CHAT_KEY`（仅限 `/ilink/bot/*`）与多把独立可吊销的 `PUSH_KEY`（仅限 `/p_9f3c7a1e8b4d2f60/*`），鉴权采用 **SHA-256 常量时间比对**，同时使用 **AES-256-GCM** 静态加密存储以便在 mTLS 控制台内随时按需查看与一键复制。
+- **单容器单端口 + mTLS 防穿透与防 CSRF**：
+  - 单容器监听单端口（`:8080`），严格按 `API_HOST` / `ADMIN_HOST` 白名单分流，并在管理面强制校验 `X-SSL-Client-Verify == SUCCESS` 及写操作同源 `Origin` / `Sec-Fetch-Site` + `application/json` 防跨站 CSRF，杜绝伪造 `Host` / Domain Fronting 穿透。
   - 内嵌单文件极简 Web 控制台（零外链 CDN），支持浏览器离线生成二维码扫码登录/续期、Key 管理与在线联调测试。
-- **零正文落盘 & 极致轻量**：
-  - 聊天正文与文件实体绝不落盘，仅持久化极小凭证与游标元数据（`< 10 KB`）。
+- **轻量持久化与极致低资源**：
+  - 聊天正文与文件实体绝不落盘，仅持久化极小加密凭证与游标元数据（`< 10 KB`）；仅在开启 `ret=-2` 补发时于 `DATA_DIR/pending.enc` 写入 **AES-256-GCM 加密**的待补发引用（补发完成立即清理）。
   - Go 静态编译二进制仅 ~7 MB，`FROM scratch` 镜像 < 10 MB，常驻内存 ~20–40 MB，CPU < 1%。
 - **新版协议保活、专属控制面指令与加密暂存补发**：
   - 完整对齐官方 `v2.1.10` 保活机制（`notifystart`、`getupdates` 35s 实时探活、按用户隔离的 `context_token` 与游标持久化；容器重启不误发 `notifystop`）。
@@ -39,7 +39,7 @@
   - 遇 `ret=-2` 时可选启用**AES-256-GCM 加密持久化暂存队列（`pending.enc`）**，容器重启不丢消息，微信发 `/wxr` 即可自动补发。
   - 支持可选的钉钉加签机器人告警，仅在真正需要人工介入时（`-14` 登录过期、`-2` 通道休眠暂存、主聊天双开冲突）精准提醒。
 - **零依赖配套 Agent Skill（`wxpush`）**：
-  - 内置 [`./skill`](./skill)（Node.js `>= 18` 零 `npm install` 依赖），读取 `~/.config/wxrelay/config.json`，默认本地 AES-128-ECB 加密直传腾讯 CDN。
+  - 内置 [`./skill`](./skill)（Node.js `>= 18` 零 `npm install` 依赖），优先读取 `~/.config/wxrelay/config.json`（兼容 `~/.config/wx/config.json`），默认本地 AES-128-ECB 加密直传腾讯 CDN。
 
 ---
 
@@ -72,9 +72,11 @@
 
 ```bash
 mkdir -p wxrelay/data
+chown -R 10001:10001 wxrelay/data
 cp .env.example wxrelay/.env
+cp examples/docker-compose.yml wxrelay/docker-compose.yml
 # 编辑 wxrelay/.env，设置 API_HOST、ADMIN_HOST、MASTER_KEY 等变量
-docker compose -f examples/docker-compose.yml up -d
+cd wxrelay && docker compose up -d
 ```
 
 生产环境 Nginx 双站点防穿透参考配置：
@@ -158,10 +160,35 @@ node skill/scripts/wxpush.mjs file ./diagram.png --as image --caption "架构图
 ## 过期机制说明（`ret=-2` 与 `ret=-14`）
 
 1. **`context_token` 休眠或限流（`ret=-2`）**：
-   - WxRelay 内置 `notifystart`、5 分钟 `getconfig` 心跳与全类型入站消息刷新 `context_token`。
-   - 若长时间未互动触发 `ret=-2`，开启内存暂存补发后，未发出的消息/已传 CDN 文件引用会暂存内存并触发钉钉通知；在微信给 ClawBot 随便回复任意 1 个字，服务将自动补发，无需重跑任务。
+   - WxRelay 内置 `notifystart`、35 秒 `getupdates` 实时探活、按用户隔离的 `context_token` 持久化，并在**任意类型入站消息**到达时自动刷新。
+   - 若长时间未互动触发 `ret=-2`，开启加密暂存补发后，未发出的消息/已传 CDN 文件引用会加密写入 `DATA_DIR/pending.enc`（容器重启不丢）并触发钉钉通知；在手机微信向 ClawBot 发送 `/wxr`（不打扰大模型）或任意 1 个字，服务将自动补发，无需重跑任务。
 2. **微信登录态过期（`ret=-14`）**：
    - 上游轮询立即熔断止损并触发钉钉告警；打开 mTLS 管理页重新扫码即可热恢复，**无需重启容器，下游所有 Key 保持不变**。
+
+---
+
+## 环境变量配置
+
+| 变量名 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `LISTEN_ADDR` | `:8080` | HTTP 监听地址 |
+| `API_HOST` | *(空)* | 允许访问 `/ilink/bot/*` 与 `/p_9f3c7a1e8b4d2f60/*` 的 `Host` |
+| `ADMIN_HOST` | *(空)* | 允许访问管理控制台与 `/api/*` 的 `Host` |
+| `DATA_DIR` | `./data` | 加密状态文件 `state.json` 与 `pending.enc` 存放目录 |
+| `MASTER_KEY` | *(自动生成)* | AES-256-GCM 主密钥（留空时自动生成至 `DATA_DIR/.master.key`） |
+| `ADMIN_REQUIRE_MTLS` | `true` | 管理端是否强制校验 `X-SSL-Client-Verify: SUCCESS` |
+| `ADMIN_DEV_TOKEN` | *(空)* | `ADMIN_REQUIRE_MTLS=false` 时的兜底管理口令（支持 `?token=` 或 Bearer） |
+| `ILINK_BASE_URL` | `https://ilinkai.weixin.qq.com` | 上游微信 iLink Bot 接口地址 |
+| `SEND_MIN_INTERVAL_MS` | `300` | 下行串行队列最小发送间隔（毫秒） |
+| `MAX_UPLOAD_MB` | `50` | 服务端 `/file` 代传模式单文件上限（MB，同时限制最大 2 并发防 OOM） |
+| `PENDING_REPLAY_ENABLED` | `true` | 是否启用 `ret=-2` 加密持久化暂存补发队列 |
+| `PENDING_REPLAY_TTL_MINUTES` | `120` | 加密暂存队列条目有效期（分钟） |
+| `PENDING_REPLAY_MAX_ITEMS` | `20` | 加密暂存队列最大条数 |
+| `CONTROL_COMMAND_ENABLED` | `true` | 是否启用本机控制指令（不转发大模型） |
+| `CONTROL_COMMAND_PREFIX` | `/wxr` | 本机控制指令前缀（2~24 字符无空格，支持在管理台热修改） |
+| `DING_TALK_ROBOT_ENABLED` | `true` | 是否启用钉钉加签机器人告警（需同时配置 URL） |
+| `DING_TALK_ROBOT_URL` | *(空)* | 钉钉群机器人完整 Webhook URL |
+| `DING_TALK_ROBOT_SECRET` | *(空)* | 钉钉群机器人加签密钥（`SEC...`） |
 
 ---
 

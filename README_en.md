@@ -26,12 +26,12 @@ It solves the exclusive long-polling lock (`getupdates`) of personal WeChat Claw
   - Shared serialized outbound queue with priority for chat responses and throttling for concurrent background pushes.
 - **Strict Credential Isolation**:
   - Native WeChat `bot_token` is encrypted at rest with **AES-256-GCM** and never leaves the server.
-  - Separate `CHAT_KEY` (for `/ilink/bot/*`) and multiple revocable `PUSH_KEY`s (for `/<RANDOM_PUSH_PREFIX>/*`), stored only as **SHA-256 hashes**.
-- **Single-Port Host Isolation & mTLS Admin UI**:
-  - Single container, single port (`:8080`), strict `API_HOST` vs `ADMIN_HOST` routing with depth-in-defense `X-SSL-Client-Verify == SUCCESS` verification to prevent Host header / Domain Fronting bypass.
+  - Separate `CHAT_KEY` (for `/ilink/bot/*`) and multiple revocable `PUSH_KEY`s (for `/p_9f3c7a1e8b4d2f60/*`), verified via constant-time **SHA-256** hash comparison and stored encrypted with **AES-256-GCM** for on-demand viewing/copying inside the mTLS Admin Console.
+- **Single-Port Host Isolation, mTLS & CSRF Defense**:
+  - Single container, single port (`:8080`), strict `API_HOST` vs `ADMIN_HOST` routing with `X-SSL-Client-Verify == SUCCESS` verification plus same-origin `Origin` / `Sec-Fetch-Site` and `application/json` CSRF enforcement on all mutating admin routes.
   - Embedded single-page Web Console (zero external CDN dependencies) for browser QR login/renewal, key management, and live test messaging.
 - **Privacy-First & Ultra-Lightweight**:
-  - Zero chat content or file persistence on disk (stores only encrypted credentials and tiny metadata `< 10 KB`).
+  - Zero chat logs or media files on disk (stores only encrypted credentials and tiny metadata `< 10 KB`; optional `ret=-2` replay queue is encrypted at rest in `DATA_DIR/pending.enc` and purged upon delivery).
   - Static Go binary (~7 MB), `FROM scratch` Docker image (< 10 MB), ~20–40 MB RAM, < 1% CPU.
 - **Resilient Keepalive, Isolated Local Control Commands & Encrypted Replay**:
   - Implements iLink `v2.1.10` liveness (`notifystart`, 35s `getupdates` liveness heartbeat, per-user isolated `context_token` & `get_updates_buf` persistence; never sends `notifystop` on normal container restarts).
@@ -39,7 +39,7 @@ It solves the exclusive long-polling lock (`getupdates`) of personal WeChat Claw
   - Optional **AES-256-GCM encrypted persistent replay queue (`pending.enc`)** on `ret=-2` that survives container restarts and auto-replays on wake-up.
   - Optional DingTalk signed webhook alerts strictly for actionable events (`ret=-14` session expiry, `ret=-2` sleep replay, dual-poller conflict).
 - **Zero-Dependency Agent Skill (`wxpush`)**:
-  - Ready-to-use Node.js (`>= 18`) CLI & `SKILL.md` in [`./skill`](./skill) reading `~/.config/wxrelay/config.json`, supporting direct AES-128-ECB CDN file uploads with zero `npm install`.
+  - Ready-to-use Node.js (`>= 18`) CLI & `SKILL.md` in [`./skill`](./skill) reading `~/.config/wxrelay/config.json` (with fallback to `~/.config/wx/config.json`), supporting direct AES-128-ECB CDN file uploads with zero `npm install`.
 
 ---
 
@@ -72,9 +72,11 @@ See [`examples/docker-compose.yml`](./examples/docker-compose.yml) and [`.env.ex
 
 ```bash
 mkdir -p wxrelay/data
+chown -R 10001:10001 wxrelay/data
 cp .env.example wxrelay/.env
+cp examples/docker-compose.yml wxrelay/docker-compose.yml
 # Edit wxrelay/.env (set API_HOST, ADMIN_HOST, MASTER_KEY, etc.)
-docker compose -f examples/docker-compose.yml up -d
+cd wxrelay && docker compose up -d
 ```
 
 For production Nginx reverse proxy with single-port mTLS anti-bypass configuration, see:
@@ -160,8 +162,8 @@ See [`skill/SKILL.md`](./skill/SKILL.md) to load `wxpush` directly as an AI Agen
 WeChat's iLink protocol has two distinct expiration states:
 
 1. **`context_token` sleep / rate-limit (`ret=-2`)**:
-   - WxRelay sends `notifystart`, runs 5-minute `getconfig` keepalives, persists `context_token` across restarts, and refreshes it on **any** inbound message type.
-   - If WeChat still returns `ret=-2` after prolonged inactivity, WxRelay optionally holds the item in an **in-memory pending replay queue** (never written to disk) and notifies via DingTalk (if enabled). Sending any character (e.g. `1`) to ClawBot on WeChat immediately replays the queued message/file automatically.
+   - WxRelay sends `notifystart`, uses 35s `getupdates` long-poll responses for live heartbeat checks, persists per-user `context_token` across restarts, and refreshes it on **any** inbound message type.
+   - If WeChat still returns `ret=-2` after prolonged inactivity, WxRelay optionally holds the item in an **AES-256-GCM encrypted persistent replay queue (`DATA_DIR/pending.enc`)** and notifies via DingTalk (if enabled). Sending `/wxr` (local ping, zero LLM usage) or any character to ClawBot on WeChat immediately replays the queued message/file automatically.
 2. **Bot login session expired (`ret=-14`)**:
    - Upstream polling pauses safely to avoid wind-control penalties and triggers a deduplicated DingTalk alert (if enabled).
    - Re-scan the QR code in the mTLS Admin Console to hot-reload the upstream session with **zero container restarts and zero key changes**.
@@ -175,15 +177,18 @@ WeChat's iLink protocol has two distinct expiration states:
 | `LISTEN_ADDR` | `:8080` | HTTP listen address |
 | `API_HOST` | *(empty)* | Allowed `Host` for `/ilink/bot/*` and `/<PREFIX>/*` |
 | `ADMIN_HOST` | *(empty)* | Allowed `Host` for the Admin Console |
-| `DATA_DIR` | `./data` | Directory for encrypted `state.json` |
-| `MASTER_KEY` | *(auto)* | AES-256-GCM master key for `bot_token` encryption |
+| `DATA_DIR` | `./data` | Directory for encrypted `state.json` and `pending.enc` |
+| `MASTER_KEY` | *(auto)* | AES-256-GCM master key (auto-generated in `DATA_DIR/.master.key` if empty) |
 | `ADMIN_REQUIRE_MTLS` | `true` | Require `X-SSL-Client-Verify: SUCCESS` on Admin routes |
 | `ADMIN_DEV_TOKEN` | *(empty)* | Fallback bearer token when `ADMIN_REQUIRE_MTLS=false` |
+| `ILINK_BASE_URL` | `https://ilinkai.weixin.qq.com` | Upstream WeChat iLink Bot base URL |
 | `SEND_MIN_INTERVAL_MS` | `300` | Minimum interval between outbound WeChat sends |
-| `MAX_UPLOAD_MB` | `50` | Max file size for server-side `/file` uploads |
-| `PENDING_REPLAY_ENABLED` | `true` | Enable in-memory replay queue on `ret=-2` |
-| `PENDING_REPLAY_TTL_MINUTES` | `120` | TTL for in-memory queued replay items |
-| `PENDING_REPLAY_MAX_ITEMS` | `20` | Max items kept in memory for replay |
+| `MAX_UPLOAD_MB` | `50` | Max file size for server-side `/file` uploads (bounded to 2 concurrent uploads) |
+| `PENDING_REPLAY_ENABLED` | `true` | Enable encrypted disk-backed replay queue (`pending.enc`) on `ret=-2` |
+| `PENDING_REPLAY_TTL_MINUTES` | `120` | TTL for queued replay items |
+| `PENDING_REPLAY_MAX_ITEMS` | `20` | Max items kept in the replay queue |
+| `CONTROL_COMMAND_ENABLED` | `true` | Enable isolated local control commands (never forwarded to LLM) |
+| `CONTROL_COMMAND_PREFIX` | `/wxr` | Local control command prefix (2–24 non-whitespace chars, hot-configurable in Admin UI) |
 | `DING_TALK_ROBOT_ENABLED` | `true` | Enable DingTalk alerts (requires `DING_TALK_ROBOT_URL`) |
 | `DING_TALK_ROBOT_URL` | *(empty)* | Full DingTalk robot webhook URL |
 | `DING_TALK_ROBOT_SECRET` | *(empty)* | DingTalk robot signing secret (`SEC...`) |

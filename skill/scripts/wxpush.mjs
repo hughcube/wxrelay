@@ -4,8 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const PRIMARY_CONFIG_PATH = path.join(os.homedir(), ".config", "wx", "config.json");
-const LEGACY_CONFIG_PATH = path.join(os.homedir(), ".config", "wxrelay", "config.json");
+const PRIMARY_CONFIG_PATH = path.join(os.homedir(), ".config", "wxrelay", "config.json");
+const FALLBACK_CONFIG_PATH = path.join(os.homedir(), ".config", "wx", "config.json");
 const FIXED_PUSH_PREFIX = "p_9f3c7a1e8b4d2f60";
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]);
 const API_TIMEOUT_MS = 30_000;
@@ -22,10 +22,10 @@ class PushError extends Error {
 
 function printUsage() {
   console.error(`Usage:
-  node wx-push.mjs status [--config <path>]
-  node wx-push.mjs text "<message>" [--config <path>]
-  node wx-push.mjs text --stdin [--config <path>]
-  node wx-push.mjs file <file_path> [--as auto|image|file] [--name <filename>] [--caption "<text>"] [--via-server] [--config <path>]
+  node wxpush.mjs status [--config <path>]
+  node wxpush.mjs text "<message>" [--config <path>]
+  node wxpush.mjs text --stdin [--config <path>]
+  node wxpush.mjs file <file_path> [--as auto|image|file] [--name <filename>] [--caption "<text>"] [--via-server] [--config <path>]
 `);
 }
 
@@ -33,8 +33,20 @@ function parseArgs(argv) {
   const args = argv.slice(2);
   const cmd = args.shift();
   const opts = { positional: [] };
+  if (cmd === "--help" || cmd === "-h") {
+    return { cmd: "", opts: { ...opts, help: true } };
+  }
+  let rawRest = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (rawRest) {
+      opts.positional.push(a);
+      continue;
+    }
+    if (a === "--") {
+      rawRest = true;
+      continue;
+    }
     if (a === "--config" && i + 1 < args.length) {
       opts.config = args[++i];
     } else if (a === "--as" && i + 1 < args.length) {
@@ -47,7 +59,7 @@ function parseArgs(argv) {
       opts.stdin = true;
     } else if (a === "--via-server") {
       opts.viaServer = true;
-    } else if (a === "--help" || a === "-h") {
+    } else if ((a === "--help" || a === "-h") && (cmd !== "text" || opts.positional.length === 0)) {
       opts.help = true;
     } else {
       opts.positional.push(a);
@@ -75,14 +87,14 @@ function loadConfig(customPath) {
     };
   }
 
-  let cfgPath = customPath || process.env.WX_CONFIG || process.env.WXRELAY_CONFIG;
+  let cfgPath = customPath || process.env.WXRELAY_CONFIG || process.env.WX_CONFIG;
   if (!cfgPath) {
-    cfgPath = fs.existsSync(PRIMARY_CONFIG_PATH) ? PRIMARY_CONFIG_PATH : LEGACY_CONFIG_PATH;
+    cfgPath = fs.existsSync(PRIMARY_CONFIG_PATH) ? PRIMARY_CONFIG_PATH : FALLBACK_CONFIG_PATH;
   }
   if (!fs.existsSync(cfgPath)) {
     throw new PushError(
       "CONFIG_NOT_FOUND",
-      `Config not found (${PRIMARY_CONFIG_PATH}). Please configure wx credentials first.`
+      `Config not found (${PRIMARY_CONFIG_PATH} or ${FALLBACK_CONFIG_PATH}). Please configure wxrelay credentials first.`
     );
   }
   let raw;
@@ -320,7 +332,7 @@ function finalizeResult(action, res) {
   };
   console.log(JSON.stringify(payload, null, 2));
   const replayNote = payload.queued_replay ? " (queued_replay=true)" : "";
-  console.error(`wx-push: ${action} failed [code=${code}, http=${httpStatus}] ${errorMsg}${replayNote}`);
+  console.error(`wxpush: ${action} failed [code=${code}, http=${httpStatus}] ${errorMsg}${replayNote}`);
   process.exit(1);
 }
 
@@ -328,7 +340,7 @@ async function main() {
   const { cmd, opts } = parseArgs(process.argv);
   if (!cmd || opts.help) {
     printUsage();
-    process.exit(cmd ? 0 : 1);
+    process.exit(opts.help ? 0 : 1);
   }
 
   const cfg = loadConfig(opts.config);
@@ -355,6 +367,9 @@ async function main() {
     if (!fs.existsSync(filePath)) {
       throw new PushError("FILE_NOT_FOUND", `File does not exist: ${filePath}`);
     }
+    if (!fs.statSync(filePath).isFile()) {
+      throw new PushError("NOT_A_FILE", `Path is not a regular file: ${filePath}`);
+    }
     const filename = opts.name || path.basename(filePath);
     const useDirect = cfg.direct_cdn && !opts.viaServer;
     const res = useDirect
@@ -377,6 +392,6 @@ main().catch((err) => {
     ...extra,
   };
   console.log(JSON.stringify(payload, null, 2));
-  console.error(`wx-push: failed [code=${code}] ${message}`);
+  console.error(`wxpush: failed [code=${code}] ${message}`);
   process.exit(1);
 });

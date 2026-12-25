@@ -40,14 +40,14 @@ func main() {
 			if err != nil {
 				log.Fatalf("create push key failed: %v", err)
 			}
-			fmt.Printf("ID: %s\nName: %s\nPushPrefix: /%s\nPushKey (shown once): %s\n", view.ID, view.Name, st.PushPathPrefix(), secret)
+			fmt.Printf("ID: %s\nName: %s\nPushPrefix: /%s\nPushKey: %s\n", view.ID, view.Name, st.PushPathPrefix(), secret)
 			return
 		case "chat-key-rotate":
 			key, err := st.RotateChatKey()
 			if err != nil {
 				log.Fatalf("rotate chat key failed: %v", err)
 			}
-			fmt.Printf("New CHAT_KEY (shown once): %s\n", key)
+			fmt.Printf("New CHAT_KEY: %s\n", key)
 			return
 		}
 	}
@@ -55,7 +55,11 @@ func main() {
 	if chatKey, created, err := st.EnsureChatKey(); err != nil {
 		log.Fatalf("ensure chat key failed: %v", err)
 	} else if created {
-		log.Printf("[init] Generated initial CHAT_KEY (shown once): %s", chatKey)
+		log.Printf("[init] Generated initial CHAT_KEY (encrypted at rest; viewable in Admin UI): %s", chatKey)
+	}
+
+	if !cfg.AdminRequireMTLS && cfg.AdminDevToken == "" {
+		log.Printf("[SECURITY WARNING] ADMIN_REQUIRE_MTLS=false and ADMIN_DEV_TOKEN is empty; ensure your reverse proxy enforces strong authentication on ADMIN_HOST!")
 	}
 
 	cli := ilink.NewClient()
@@ -92,11 +96,12 @@ func main() {
 	}
 
 	// Unblock downstream long-polling getupdates first so HTTP shutdown finishes immediately
+	// Keep total shutdown budget well under Docker's 30s stop_grace_period (10s + 8s = 18s).
 	hub.BeginShutdown()
-	shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutCtx)
-	hub.Stop(10 * time.Second)
+	hub.Stop(8 * time.Second)
 	log.Printf("[wxrelay] stopped cleanly")
 }
 
