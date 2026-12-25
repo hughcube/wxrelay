@@ -33,9 +33,10 @@ It solves the exclusive long-polling lock (`getupdates`) of personal WeChat Claw
 - **Privacy-First & Ultra-Lightweight**:
   - Zero chat content or file persistence on disk (stores only encrypted credentials and tiny metadata `< 10 KB`).
   - Static Go binary (~7 MB), `FROM scratch` Docker image (< 10 MB), ~20–40 MB RAM, < 1% CPU.
-- **Resilient Keepalive & Smart Alerts**:
-  - Implements iLink `v2.1.10` liveness (`notifystart`/`notifystop`, 5-minute `getconfig` heartbeat, persistent `get_updates_buf` and `context_token`).
-  - Optional in-memory pending replay queue on `ret=-2` (auto-replays as soon as you send any character to ClawBot on WeChat).
+- **Resilient Keepalive, Isolated Local Control Commands & Encrypted Replay**:
+  - Implements iLink `v2.1.10` liveness (`notifystart`, 35s `getupdates` liveness heartbeat, per-user isolated `context_token` & `get_updates_buf` persistence; never sends `notifystop` on normal container restarts).
+  - Dedicated **local control command namespace** (default `/wxr`, alias `/wxrelay`, hot-configurable in the mTLS Web Console): send `/wxr` (or `/wxr status` / `replay` / `help`) on WeChat to ping WxRelay directly, refresh `context_token`, and trigger queued replay with **zero LLM token usage and zero collision with downstream `/ping` / `/status` commands** (plus `//wxr ...` escape passthrough).
+  - Optional **AES-256-GCM encrypted persistent replay queue (`pending.enc`)** on `ret=-2` that survives container restarts and auto-replays on wake-up.
   - Optional DingTalk signed webhook alerts strictly for actionable events (`ret=-14` session expiry, `ret=-2` sleep replay, dual-poller conflict).
 - **Zero-Dependency Agent Skill (`wxpush`)**:
   - Ready-to-use Node.js (`>= 18`) CLI & `SKILL.md` in [`./skill`](./skill) reading `~/.config/wxrelay/config.json`, supporting direct AES-128-ECB CDN file uploads with zero `npm install`.

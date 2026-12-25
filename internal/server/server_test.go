@@ -43,6 +43,8 @@ func setupTestEnv(t *testing.T, upstreamHandler http.HandlerFunc) (*Server, *rel
 		PendingReplayEnabled:  true,
 		PendingReplayTTL:      time.Hour,
 		PendingReplayMaxItems: 10,
+		ControlCommandEnabled: true,
+		ControlCommandPrefix:  "/wxr",
 	}
 
 	st, err := store.Open(cfg.DataDir, cfg.MasterKey)
@@ -460,6 +462,154 @@ func TestReliabilityHardeningRegressions(t *testing.T) {
 	cleanup()
 	if notifyStopHits.Load() != 0 {
 		t.Fatalf("Hub.Stop() must NOT call /ilink/bot/msg/notifystop on restart, got %d hits", notifyStopHits.Load())
+	}
+}
+
+func TestControlCommandsIsolationEscapeAndHotConfig(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		sentTexts   []string
+		emitInbound = make(chan string, 8)
+		failPush    atomic.Bool
+	)
+
+	srv, hub, chatKey, pushKey, pushPrefix, cleanup := setupTestEnv(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ilink/bot/getupdates":
+			select {
+			case raw := <-emitInbound:
+				_, _ = w.Write([]byte(raw))
+			case <-time.After(50 * time.Millisecond):
+				_, _ = w.Write([]byte(`{"ret":0,"msgs":[]}`))
+			}
+		case "/ilink/bot/sendmessage":
+			body, _ := io.ReadAll(r.Body)
+			if failPush.Swap(false) {
+				_, _ = w.Write([]byte(`{"ret":-2,"errmsg":"context expired"}`))
+				return
+			}
+			var parsed struct {
+				Msg struct {
+					ItemList []struct {
+						TextItem *struct {
+							Text string `json:"text"`
+						} `json:"text_item"`
+					} `json:"item_list"`
+				} `json:"msg"`
+			}
+			_ = json.Unmarshal(body, &parsed)
+			if len(parsed.Msg.ItemList) > 0 && parsed.Msg.ItemList[0].TextItem != nil {
+				mu.Lock()
+				sentTexts = append(sentTexts, parsed.Msg.ItemList[0].TextItem.Text)
+				mu.Unlock()
+			}
+			_, _ = w.Write([]byte(`{"ret":0}`))
+		default:
+			_, _ = w.Write([]byte(`{"ret":0}`))
+		}
+	})
+	defer cleanup()
+
+	pollOnce := func(timeout time.Duration) string {
+		req := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/ilink/bot/getupdates", strings.NewReader(`{}`))
+		req.Host = "api.wxrelay.test"
+		req.Header.Set("Authorization", "Bearer "+chatKey)
+		ctx, cancel := context.WithTimeout(req.Context(), timeout)
+		defer cancel()
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req.WithContext(ctx))
+		return rec.Body.String()
+	}
+
+	// Register chat harness as active via initial short poll
+	_ = pollOnce(70 * time.Millisecond)
+
+	// Seed a pending replay item first
+	_, _ = hub.Store().UpdateContextToken("owner@im.wechat", "ctx_old")
+	failPush.Store(true)
+	tReq := httptest.NewRequest(http.MethodPost, "http://api.wxrelay.test/"+pushPrefix+"/text", strings.NewReader(`{"text":"queued_before_wxr"}`))
+	tReq.Host = "api.wxrelay.test"
+	tReq.Header.Set("Authorization", "Bearer "+pushKey)
+	tRec := httptest.NewRecorder()
+	srv.ServeHTTP(tRec, tReq)
+	if tRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 to queue pending item, got %d", tRec.Code)
+	}
+
+	// 1. Send /wxr -> intercepted (chat harness MUST NOT receive it), replies pong + triggers replay!
+	emitInbound <- `{"ret":0,"get_updates_buf":"b1","msgs":[{"from_user_id":"owner@im.wechat","message_type":1,"context_token":"ctx_wxr_1","item_list":[{"type":1,"text_item":{"text":"/wxr"}}]}]}`
+	time.Sleep(250 * time.Millisecond)
+
+	gotPolled := pollOnce(120 * time.Millisecond)
+	if strings.Contains(gotPolled, "/wxr") {
+		t.Fatalf("/wxr must NOT be forwarded to chat harness, got: %s", gotPolled)
+	}
+	mu.Lock()
+	joined := strings.Join(sentTexts, "\n---\n")
+	sentTexts = nil
+	mu.Unlock()
+	if !strings.Contains(joined, "pong") || !strings.Contains(joined, "queued_before_wxr") {
+		t.Fatalf("expected both pong reply and replayed message, got:\n%s", joined)
+	}
+
+	// 2. Downstream LLM commands (/ping, /status), unknown /wxr sentence, multiline text, and stranger /wxr MUST pass through untouched
+	emitInbound <- `{"ret":0,"get_updates_buf":"b2","msgs":[` +
+		`{"from_user_id":"owner@im.wechat","message_type":1,"context_token":"ctx_wxr_2","item_list":[{"type":1,"text_item":{"text":"/ping"}}]},` +
+		`{"from_user_id":"owner@im.wechat","message_type":1,"context_token":"ctx_wxr_2","item_list":[{"type":1,"text_item":{"text":"/wxr 怎么配置"}}]},` +
+		`{"from_user_id":"owner@im.wechat","message_type":1,"context_token":"ctx_wxr_2","item_list":[{"type":1,"text_item":{"text":"/wxr\n第二行日志"}}]},` +
+		`{"from_user_id":"stranger@im.wechat","message_type":1,"context_token":"ctx_stranger","item_list":[{"type":1,"text_item":{"text":"/wxr"}}]}` +
+		`]}`
+	time.Sleep(120 * time.Millisecond)
+	gotPass := pollOnce(300 * time.Millisecond)
+	for _, want := range []string{"/ping", "/wxr 怎么配置", "第二行日志", "stranger@im.wechat"} {
+		if !strings.Contains(gotPass, want) {
+			t.Fatalf("expected %q to pass through untouched to chat harness, got: %s", want, gotPass)
+		}
+	}
+
+	// 3. Mixed batch: [/wxr status, //wxr ping (escape), normal chat]
+	emitInbound <- `{"ret":0,"get_updates_buf":"b3","msgs":[` +
+		`{"from_user_id":"owner@im.wechat","message_type":1,"context_token":"ctx_wxr_3","item_list":[{"type":1,"text_item":{"text":"/wxr status"}}]},` +
+		`{"from_user_id":"owner@im.wechat","message_type":1,"context_token":"ctx_wxr_3","item_list":[{"type":1,"text_item":{"text":"//wxr ping"}}]},` +
+		`{"from_user_id":"owner@im.wechat","message_type":1,"context_token":"ctx_wxr_3","item_list":[{"type":1,"text_item":{"text":"正常对话"}}]}` +
+		`]}`
+	time.Sleep(200 * time.Millisecond)
+	gotMixed := pollOnce(300 * time.Millisecond)
+	if strings.Contains(gotMixed, "/wxr status") {
+		t.Fatalf("/wxr status should have been stripped from mixed batch: %s", gotMixed)
+	}
+	if !strings.Contains(gotMixed, `"/wxr ping"`) || !strings.Contains(gotMixed, "正常对话") {
+		t.Fatalf("expected escaped '/wxr ping' and normal chat to reach harness, got: %s", gotMixed)
+	}
+	mu.Lock()
+	statusReply := strings.Join(sentTexts, "\n")
+	sentTexts = nil
+	mu.Unlock()
+	if !strings.Contains(statusReply, "WxRelay 运行状态") {
+		t.Fatalf("expected status reply from /wxr status, got: %q", statusReply)
+	}
+
+	// 4. Hot-update control prefix via Admin API -> #hb works immediately without restart
+	admReq := httptest.NewRequest(http.MethodPost, "http://gui.wxrelay.test/api/settings/control-command", strings.NewReader(`{"enabled":true,"prefix":"#hb"}`))
+	admReq.Host = "gui.wxrelay.test"
+	admReq.Header.Set("X-SSL-Client-Verify", "SUCCESS")
+	admRec := httptest.NewRecorder()
+	srv.ServeHTTP(admRec, admReq)
+	if admRec.Code != http.StatusOK || !strings.Contains(admRec.Body.String(), `"prefix":"#hb"`) {
+		t.Fatalf("admin control-command update failed: code=%d body=%s", admRec.Code, admRec.Body.String())
+	}
+
+	emitInbound <- `{"ret":0,"get_updates_buf":"b4","msgs":[{"from_user_id":"owner@im.wechat","message_type":1,"context_token":"ctx_wxr_4","item_list":[{"type":1,"text_item":{"text":"#hb help"}}]}]}`
+	time.Sleep(200 * time.Millisecond)
+	gotAfter := pollOnce(120 * time.Millisecond)
+	if strings.Contains(gotAfter, "#hb help") {
+		t.Fatalf("new prefix '#hb help' should have been intercepted: %s", gotAfter)
+	}
+	mu.Lock()
+	helpReply := strings.Join(sentTexts, "\n")
+	mu.Unlock()
+	if !strings.Contains(helpReply, "#hb status") || !strings.Contains(helpReply, "##hb") {
+		t.Fatalf("expected help reply reflecting new prefix #hb, got: %q", helpReply)
 	}
 }
 

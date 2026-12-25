@@ -21,6 +21,8 @@ type Config struct {
 	PendingReplayEnabled  bool
 	PendingReplayTTL      time.Duration
 	PendingReplayMaxItems int
+	ControlCommandEnabled bool
+	ControlCommandPrefix  string
 
 	DingTalkEnabled bool
 	DingTalkURL     string
@@ -59,6 +61,8 @@ func Load() Config {
 		PendingReplayEnabled:  envBool("PENDING_REPLAY_ENABLED", true),
 		PendingReplayTTL:      time.Duration(replayTTLMin) * time.Minute,
 		PendingReplayMaxItems: replayMax,
+		ControlCommandEnabled: envBool("CONTROL_COMMAND_ENABLED", true),
+		ControlCommandPrefix:  envString("CONTROL_COMMAND_PREFIX", "/wxr"),
 		DingTalkEnabled:       envBool("DING_TALK_ROBOT_ENABLED", true),
 		DingTalkURL:           strings.TrimSpace(os.Getenv("DING_TALK_ROBOT_URL")),
 		DingTalkSecret:        strings.TrimSpace(os.Getenv("DING_TALK_ROBOT_SECRET")),

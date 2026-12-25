@@ -27,6 +27,7 @@ func (s *Server) registerAdminRoutes() {
 	s.adminMux.HandleFunc("/api/push-keys", s.handleAdminPushKeys)
 	s.adminMux.HandleFunc("/api/push-keys/", s.handleAdminPushKeyItem)
 	s.adminMux.HandleFunc("/api/settings/pending-replay", s.handleAdminPendingReplay)
+	s.adminMux.HandleFunc("/api/settings/control-command", s.handleAdminControlCommand)
 	s.adminMux.HandleFunc("/api/test/text", s.handleAdminTestText)
 	s.adminMux.HandleFunc("/api/test/dingtalk", s.handleAdminTestDingTalk)
 }
@@ -65,15 +66,16 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		pushEndpoint = apiOrigin + "/" + pushPrefix
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":         s.hub.Status(),
-		"api_origin":     apiOrigin,
-		"push_prefix":    pushPrefix,
-		"push_endpoint":  pushEndpoint,
-		"chat_key_meta":  map[string]any{"prefix": chatPrefix, "secret": s.hub.Store().ChatKeySecret(), "rotated_at": chatRotatedAt},
-		"push_keys":      s.hub.Store().ListPushKeys(),
-		"mtls_dn":        strings.TrimSpace(r.Header.Get("X-SSL-Client-DN")),
-		"mtls_verified":  strings.TrimSpace(r.Header.Get("X-SSL-Client-Verify")) == "SUCCESS",
-		"qr_session":     s.hub.GetQRLoginSession(),
+		"status":          s.hub.Status(),
+		"api_origin":      apiOrigin,
+		"push_prefix":     pushPrefix,
+		"push_endpoint":   pushEndpoint,
+		"chat_key_meta":   map[string]any{"prefix": chatPrefix, "secret": s.hub.Store().ChatKeySecret(), "rotated_at": chatRotatedAt},
+		"push_keys":       s.hub.Store().ListPushKeys(),
+		"control_command": s.hub.ControlCommandConfig(),
+		"mtls_dn":         strings.TrimSpace(r.Header.Get("X-SSL-Client-DN")),
+		"mtls_verified":   strings.TrimSpace(r.Header.Get("X-SSL-Client-Verify")) == "SUCCESS",
+		"qr_session":      s.hub.GetQRLoginSession(),
 	})
 }
 
@@ -204,6 +206,31 @@ func (s *Server) handleAdminPendingReplay(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": req.Enabled})
+}
+
+func (s *Server) handleAdminControlCommand(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Enabled bool   `json:"enabled"`
+		Prefix  string `json:"prefix"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Prefix) == "" {
+		req.Prefix = s.hub.ControlCommandConfig().Prefix
+	}
+	cfg, err := s.hub.SetControlCommandConfig(req.Enabled, req.Prefix)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	log.Printf("[admin] actor=%q updated control_command enabled=%v prefix=%q", adminActor(r), cfg.Enabled, cfg.Prefix)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "control_command": cfg})
 }
 
 func (s *Server) handleAdminTestText(w http.ResponseWriter, r *http.Request) {

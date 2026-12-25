@@ -74,8 +74,10 @@ type persistedState struct {
 	// Legacy single-slot fields kept for seamless migration on load()
 	ContextToken         string                        `json:"context_token,omitempty"`
 	ContextTokenUserID   string                        `json:"context_token_user_id,omitempty"`
-	ContextTokenUpdated  int64                         `json:"context_token_updated_at,omitempty"`
-	PendingReplayEnabled *bool                         `json:"pending_replay_enabled,omitempty"`
+	ContextTokenUpdated   int64                         `json:"context_token_updated_at,omitempty"`
+	PendingReplayEnabled  *bool                         `json:"pending_replay_enabled,omitempty"`
+	ControlCommandEnabled *bool                         `json:"control_command_enabled,omitempty"`
+	ControlCommandPrefix  string                        `json:"control_command_prefix,omitempty"`
 }
 
 type Store struct {
@@ -703,4 +705,49 @@ func (s *Store) SetPendingReplayEnabled(enabled bool) error {
 	defer s.mu.Unlock()
 	s.state.PendingReplayEnabled = &enabled
 	return s.saveLocked()
+}
+
+func ValidateControlPrefix(prefix string) (string, error) {
+	p := strings.TrimSpace(prefix)
+	if len(p) < 2 || len(p) > 24 {
+		return "", errors.New("control command prefix length must be 2..24 characters")
+	}
+	for _, r := range p {
+		if r <= 0x20 || r == 0x7f {
+			return "", errors.New("control command prefix must not contain whitespace or control characters")
+		}
+	}
+	return p, nil
+}
+
+func (s *Store) ControlCommandConfig(defaultEnabled bool, defaultPrefix string) (enabled bool, prefix string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	enabled = defaultEnabled
+	if s.state.ControlCommandEnabled != nil {
+		enabled = *s.state.ControlCommandEnabled
+	}
+	prefix = strings.TrimSpace(s.state.ControlCommandPrefix)
+	if prefix == "" {
+		prefix = strings.TrimSpace(defaultPrefix)
+	}
+	if prefix == "" {
+		prefix = "/wxr"
+	}
+	return enabled, prefix
+}
+
+func (s *Store) SetControlCommandConfig(enabled bool, prefix string) (string, error) {
+	cleaned, err := ValidateControlPrefix(prefix)
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state.ControlCommandEnabled = &enabled
+	s.state.ControlCommandPrefix = cleaned
+	if err := s.saveLocked(); err != nil {
+		return "", err
+	}
+	return cleaned, nil
 }

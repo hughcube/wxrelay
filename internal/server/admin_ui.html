@@ -451,6 +451,23 @@
     height: auto;
   }
 
+  .cmd-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 10px;
+  }
+  .cmd-chip {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    color: var(--text-2);
+    background: var(--well);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 4px 8px;
+    max-width: 100%;
+    word-break: break-all;
+  }
   .muted { color: var(--muted); font-size: 12px; }
 
   /* Floating Toast */
@@ -645,6 +662,24 @@
 
   <section class="card">
     <div class="card-head">
+      <h2 class="card-title">
+        <span>本机控制指令</span>
+        <span class="sub-path">不转发大模型</span>
+      </h2>
+      <div class="btn-group">
+        <button class="sec sm" onclick="toggleControlCmd()" id="btnCtrlEnabled">控制指令：-</button>
+      </div>
+    </div>
+    <p class="card-desc">在微信发送专属命名空间指令，由 WxRelay 直接秒回并静默刷新 Context Token，绝不占用 <code>/ping</code> 等大模型指令。</p>
+    <div class="input-row">
+      <input type="text" id="ctrlPrefix" placeholder="控制前缀，默认 /wxr（2~24 位无空格）" maxlength="24" />
+      <button class="sec" onclick="saveControlPrefix()">保存前缀</button>
+    </div>
+    <div id="ctrlChips" class="cmd-chips"></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
       <h2 class="card-title"><span>在线联调测试</span></h2>
     </div>
     <div class="input-row">
@@ -825,6 +860,7 @@ async function loadOverview() {
     renderChatKey();
     document.getElementById('pushEndpoint').textContent = d.push_endpoint || '-';
     document.getElementById('btnReplay').textContent = '加密暂存补发：' + (st.pending_replay_enabled ? '开启' : '关闭');
+    renderControlCommand(d.control_command);
     renderPushKeysList();
   } catch (e) {
     toast('加载失败：' + e.message);
@@ -978,6 +1014,55 @@ async function toggleReplay() {
     await api('/api/settings/pending-replay', { method: 'POST', body: JSON.stringify({ enabled: next }) });
     loadOverview();
   } catch (e) { toast(e.message); }
+}
+
+function renderControlCommand(cfg) {
+  const enabled = cfg ? Boolean(cfg.enabled) : true;
+  const prefix = (cfg && cfg.prefix) || '/wxr';
+  const btn = document.getElementById('btnCtrlEnabled');
+  if (btn) btn.textContent = '控制指令：' + (enabled ? '开启' : '关闭');
+  const inp = document.getElementById('ctrlPrefix');
+  if (inp && document.activeElement !== inp) inp.value = prefix;
+  const chips = document.getElementById('ctrlChips');
+  if (chips) {
+    const esc = prefix.slice(0, 1) + prefix;
+    const list = [
+      prefix + '（探活+续期）',
+      prefix + ' status',
+      prefix + ' replay',
+      prefix + ' help',
+      esc + ' ...（逃逸转大模型）',
+    ];
+    chips.innerHTML = list.map(t => `<span class="cmd-chip">${escapeHtml(t)}</span>`).join('');
+  }
+}
+
+async function toggleControlCmd() {
+  if (!overviewData || !overviewData.control_command) return;
+  const cur = overviewData.control_command;
+  try {
+    const d = await api('/api/settings/control-command', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: !cur.enabled, prefix: cur.prefix })
+    });
+    toast('本机控制指令已' + (d.control_command.enabled ? '开启' : '关闭'));
+    loadOverview();
+  } catch (e) { toast(e.message); }
+}
+
+async function saveControlPrefix() {
+  const inp = document.getElementById('ctrlPrefix');
+  const prefix = (inp ? inp.value : '').trim();
+  if (!prefix) return toast('请输入控制前缀，例如 /wxr');
+  const enabled = overviewData && overviewData.control_command ? overviewData.control_command.enabled : true;
+  try {
+    const d = await api('/api/settings/control-command', {
+      method: 'POST',
+      body: JSON.stringify({ enabled, prefix })
+    });
+    toast('控制前缀已更新为 ' + d.control_command.prefix);
+    loadOverview();
+  } catch (e) { toast('保存失败：' + e.message); }
 }
 
 async function logoutWeChat() {

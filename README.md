@@ -33,9 +33,10 @@
 - **零正文落盘 & 极致轻量**：
   - 聊天正文与文件实体绝不落盘，仅持久化极小凭证与游标元数据（`< 10 KB`）。
   - Go 静态编译二进制仅 ~7 MB，`FROM scratch` 镜像 < 10 MB，常驻内存 ~20–40 MB，CPU < 1%。
-- **新版协议保活与静默补发**：
-  - 完整对齐官方 `v2.1.10` 保活机制（`notifystart`/`notifystop`、5 分钟 `getconfig` 心跳、游标与 `context_token` 持久化，且任意入站消息类型均刷新 `context_token`）。
-  - 遇 `ret=-2` 时可选启用**纯内存暂存补发队列**，下次在微信给 ClawBot 随便回一个字即毫秒自动补发。
+- **新版协议保活、专属控制面指令与加密暂存补发**：
+  - 完整对齐官方 `v2.1.10` 保活机制（`notifystart`、`getupdates` 35s 实时探活、按用户隔离的 `context_token` 与游标持久化；容器重启不误发 `notifystop`）。
+  - 内置**独立命名空间本机控制指令**（默认 `/wxr`，兼容 `/wxrelay`，管理台支持热改前缀或关闭）：发 `/wxr`（或 `/wxr status` / `replay` / `help`）由 WxRelay 毫秒直回并静默续期 Token、自动补发积压消息，**完全不转发给大模型、绝不占用 `/ping` 等大模型斜杠指令**，并支持双前缀 `//wxr ...` 逃逸透传。
+  - 遇 `ret=-2` 时可选启用**AES-256-GCM 加密持久化暂存队列（`pending.enc`）**，容器重启不丢消息，微信发 `/wxr` 即可自动补发。
   - 支持可选的钉钉加签机器人告警，仅在真正需要人工介入时（`-14` 登录过期、`-2` 通道休眠暂存、主聊天双开冲突）精准提醒。
 - **零依赖配套 Agent Skill（`wxpush`）**：
   - 内置 [`./skill`](./skill)（Node.js `>= 18` 零 `npm install` 依赖），读取 `~/.config/wxrelay/config.json`，默认本地 AES-128-ECB 加密直传腾讯 CDN。

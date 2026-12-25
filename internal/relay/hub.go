@@ -96,10 +96,11 @@ type sendJobResult struct {
 }
 
 type Hub struct {
-	cfg      config.Config
-	store    *store.Store
-	ilink    *ilink.Client
-	dingtalk *notify.DingTalk
+	cfg       config.Config
+	store     *store.Store
+	ilink     *ilink.Client
+	dingtalk  *notify.DingTalk
+	startedAt time.Time
 
 	rootCtx        context.Context
 	rootCancel     context.CancelFunc
@@ -157,6 +158,7 @@ func NewHub(cfg config.Config, st *store.Store, cli *ilink.Client, dt *notify.Di
 		store:          st,
 		ilink:          cli,
 		dingtalk:       dt,
+		startedAt:      time.Now(),
 		rootCtx:        rootCtx,
 		rootCancel:     rootCancel,
 		shutdownCtx:    shutCtx,
@@ -392,16 +394,38 @@ func (h *Hub) runUpstreamPoller(ctx context.Context, done chan struct{}) {
 					}
 				}
 			}
-			if tokenUpdated {
-				h.dingtalk.ResetCooldown("context_expired")
-				go h.flushPendingReplay()
+			// Filter dedicated WxRelay control commands (e.g. /wxr) BEFORE forwarding to chat harness
+			var forwardRaw []byte
+			var ctrlCmds []parsedControlCmd
+			var ctrlPrefix string
+			if len(meta.Msgs) > 0 {
+				forwardRaw, ctrlCmds, ctrlPrefix = h.filterControlCommands(raw)
 			}
 
-			// Forward unmodified raw JSON bytes to the active chat harness (with grace-window buffering)
-			if len(meta.Msgs) > 0 {
-				log.Printf("[upstream] getupdates received %d msg(s), context_token_updated=%v changed=%v",
-					len(meta.Msgs), tokenUpdated, tokenChanged)
-				h.enqueueForChatHarness(raw)
+			// Dispatch intercepted local control replies on highPriCh BEFORE lowPriCh replay
+			hasReplayCmd := false
+			for _, cmd := range ctrlCmds {
+				if cmd.Command == "replay" {
+					hasReplayCmd = true
+				}
+				go h.executeControlCommand(cmd, ctrlPrefix)
+			}
+
+			if tokenUpdated {
+				h.dingtalk.ResetCooldown("context_expired")
+				if !hasReplayCmd {
+					go h.flushPendingReplay()
+				}
+			}
+
+			// Forward unmodified raw JSON bytes (or filtered batch) to the active chat harness
+			if len(forwardRaw) > 0 {
+				log.Printf("[upstream] getupdates received %d msg(s), context_token_updated=%v changed=%v control_intercepted=%d",
+					len(meta.Msgs), tokenUpdated, tokenChanged, len(ctrlCmds))
+				h.enqueueForChatHarness(forwardRaw)
+			} else if len(ctrlCmds) > 0 {
+				log.Printf("[upstream] getupdates intercepted %d control cmd(s), context_token_updated=%v (not forwarded to chat harness)",
+					len(ctrlCmds), tokenUpdated)
 			}
 		}
 	}
@@ -1117,9 +1141,14 @@ func (h *Hub) notifyContextExpired(source, summary string, queued bool, ret int,
 		if ageSec > 0 {
 			ageStr = fmt.Sprintf("%.1f 小时", float64(ageSec)/3600.0)
 		}
+		ctrlCfg := h.ControlCommandConfig()
+		actionHint := "打开手机微信向 **微信ClawBot** 发送任意内容（如 `1`）即可刷新"
+		if ctrlCfg.Enabled && ctrlCfg.Prefix != "" {
+			actionHint = fmt.Sprintf("打开手机微信向 **微信ClawBot** 发送 `%s` 即可静默刷新并自动补发（不触发大模型回复）", ctrlCfg.Prefix)
+		}
 		body := fmt.Sprintf(
-			"### ⏳ WxRelay 微信推送通道休眠 (ret=%d)\n\n- **触发来源**：`%s`\n- **待发内容**：%s\n- **距上次微信互动**：%s\n- **暂存状态**：%s\n- **操作**：打开手机微信向 **微信ClawBot** 发送任意内容（如 `1`）即可刷新",
-			ret, source, summary, ageStr, status,
+			"### ⏳ WxRelay 微信推送通道休眠 (ret=%d)\n\n- **触发来源**：`%s`\n- **待发内容**：%s\n- **距上次微信互动**：%s\n- **暂存状态**：%s\n- **操作**：%s",
+			ret, source, summary, ageStr, status, actionHint,
 		)
 		_, err := h.dingtalk.SendMarkdown(ctx, "context_expired", 15*time.Minute, "WxRelay 推送通道休眠提醒", body)
 		if err != nil {
